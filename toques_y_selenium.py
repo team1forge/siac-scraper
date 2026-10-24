@@ -3,9 +3,6 @@ toques_y_selenium.py
 La VPN la conecta una persona a mano ANTES de ejecutar el script (el script no la toca).
 1) Abre el portal de distribuidores y hace clic en la opción SIAC Único.
 2) Por cada RUC del Excel: busca, extrae los datos al CSV, cierra todo y reabre SIAC Único.
-La VPN la conecta una persona a mano ANTES de ejecutar el script (el script no la toca).
-1) Abre el portal de distribuidores y hace clic en la opción SIAC Único.
-2) Por cada RUC del Excel: busca, extrae los datos al CSV, cierra todo y reabre SIAC Único.
 
 Uso:
   python toques_y_selenium.py                       # con la VPN ya conectada: portal -> SIAC -> lote
@@ -19,21 +16,17 @@ sale una ventana con cuántos RUCs se extrajeron y el tiempo de trabajo.
 import argparse
 import base64
 import csv
-import csv
 import logging
 import re
 import sys
 import time
 from pathlib import Path
 from urllib.parse import unquote
-from urllib.parse import unquote
 
 import keyring
 from pywinauto import Desktop
 from pywinauto.keyboard import send_keys
 from selenium import webdriver
-from selenium.common.exceptions import UnexpectedAlertPresentException
-from selenium.webdriver.common.action_chains import ActionChains
 from selenium.common.exceptions import UnexpectedAlertPresentException
 from selenium.webdriver.common.action_chains import ActionChains
 from selenium.webdriver.common.by import By
@@ -43,14 +36,10 @@ from selenium.webdriver.support.ui import WebDriverWait
 
 from pantalla_carga import HandlerPantalla, PantallaCarga, formato_miles, formato_tiempo
 
-from pantalla_carga import HandlerPantalla, PantallaCarga, formato_miles, formato_tiempo
-
 # ============================ CONFIG ============================
-# Login: la contraseña se guarda en el Administrador de credenciales de Windows
 # Login: la contraseña se guarda en el Administrador de credenciales de Windows
 # (python toques_y_selenium.py --guardar-password), NUNCA en este archivo.
 USUARIO_VPN = "D79983538"
-KEYRING_SERVICIO = "ivanti_vpn"   # no cambiar: ahí ya está guardada la contraseña
 KEYRING_SERVICIO = "ivanti_vpn"   # no cambiar: ahí ya está guardada la contraseña
 PAUSA_TECLA = 0.15            # segundos entre tecla y tecla (súbelo si el diálogo se pierde caracteres)
 ESPERA_FOCO = 1.5               # segundos antes de empezar a teclear (que el diálogo tome el foco)
@@ -114,20 +103,17 @@ _pantalla = PantallaCarga()               # se muestra con _pantalla.iniciar() e
 
 
 # ------------------------ credenciales ------------------------
-# ------------------------ credenciales ------------------------
 def _escritorio():
     return Desktop(backend="uia")
 
 
 def _escapar_teclas(texto):
     """Escapa los caracteres especiales de send_keys (+ ^ % ~ ( ) { } [ ])."""
-    """Escapa los caracteres especiales de send_keys (+ ^ % ~ ( ) { } [ ])."""
     return "".join("{%s}" % c if c in "+^%~(){}[]" else c for c in texto)
 
 
 def guardar_password():
     import getpass
-    pwd = getpass.getpass(f"Contraseña para {USUARIO_VPN} (no se mostrará): ")
     pwd = getpass.getpass(f"Contraseña para {USUARIO_VPN} (no se mostrará): ")
     if not pwd:
         print("Contraseña vacía; no se guardó nada.")
@@ -240,16 +226,6 @@ def _buscar_toggle(driver):
                 return el
         except Exception:
             continue
-    # 0) Un botón/desplegable cuyo texto ES un tipo de búsqueda (en la ficha del cliente
-    #    hay muchos textos con "Cuenta"; así no confunde una etiqueta con el botón)
-    opciones = {_normaliza(o) for o in OPCIONES_BUSQUEDA}
-    for el in driver.find_elements(By.XPATH, "//button | //*[contains(@class,'dropdown-toggle')]"
-                                             " | //*[@data-toggle='dropdown']"):
-        try:
-            if el.is_displayed() and _normaliza(" ".join(el.text.split())) in opciones:
-                return el
-        except Exception:
-            continue
     # 1) Por su texto actual: es el único que muestra un tipo de búsqueda
     for opcion in OPCIONES_BUSQUEDA:
         xp = _xpath_texto(("button", "a", "span", "div"), opcion)
@@ -311,8 +287,6 @@ def seleccionar_tipo_busqueda(driver, texto=TIPO_BUSQUEDA):
     except Exception:
         driver.execute_script("arguments[0].click();", opcion)
     time.sleep(1)
-    toggle = _buscar_toggle(driver)
-    nuevo = toggle.text.strip() if toggle is not None else ""
     toggle = _buscar_toggle(driver)
     nuevo = toggle.text.strip() if toggle is not None else ""
     if _normaliza(texto) in _normaliza(nuevo):
@@ -1652,15 +1626,7 @@ def abrir_siac(driver, texto=TEXTO_OPCION):
     # Solo el elemento más interno con el texto: un <td>/<li> contenedor del menú también
     # "contiene" el texto, y al clicar su centro caía en otro enlace (ej. SIVCO).
     hoja = f"contains({tr},'{objetivo}') and not(.//*[contains({tr},'{objetivo}')])"
-    # Solo el elemento más interno con el texto: un <td>/<li> contenedor del menú también
-    # "contiene" el texto, y al clicar su centro caía en otro enlace (ej. SIVCO).
-    hoja = f"contains({tr},'{objetivo}') and not(.//*[contains({tr},'{objetivo}')])"
     xpath = (
-        f"//a[{hoja}]"
-        f" | //button[{hoja}]"
-        f" | //span[{hoja}]"
-        f" | //td[{hoja}]"
-        f" | //li[{hoja}]"
         f"//a[{hoja}]"
         f" | //button[{hoja}]"
         f" | //span[{hoja}]"
@@ -1680,8 +1646,6 @@ def abrir_siac(driver, texto=TEXTO_OPCION):
 
     log.info("[7/8] Portal: clic en <%s> %r (href=%s)", el.tag_name,
              el.text.strip() or texto, el.get_attribute("href"))
-    log.info("[7/8] Portal: clic en <%s> %r (href=%s)", el.tag_name,
-             el.text.strip() or texto, el.get_attribute("href"))
     pestanas_antes = driver.window_handles
     driver.execute_script("arguments[0].scrollIntoView({block:'center'});", el)
     time.sleep(0.3)
@@ -1690,7 +1654,6 @@ def abrir_siac(driver, texto=TEXTO_OPCION):
     except Exception:
         driver.execute_script("arguments[0].click();", el)  # por si algo la tapa
 
-    ir_a_ventana_siac(driver, pestanas_antes)
     ir_a_ventana_siac(driver, pestanas_antes)
 
     # SIAC pide autenticación solo la 1ra vez (es otra aplicación tras el portal)
@@ -1713,7 +1676,6 @@ def abrir_siac(driver, texto=TEXTO_OPCION):
 
     time.sleep(2)                       # que SIAC termine de pintar la barra de búsqueda
     seleccionar_tipo_busqueda(driver)
-    return driver.current_window_handle
     return driver.current_window_handle
 
 
@@ -1891,7 +1853,6 @@ def flujo_portal(url=URL_SELENIUM, opcion=TEXTO_OPCION):
     driver.get(url)                        # con pageLoadStrategy 'none' vuelve enseguida
     esperar_credenciales_usuario(driver)
     _esperar_carga(driver)
-    _esperar_carga(driver)
     log.info("[6/8] Portal listo: %s", driver.current_url)
     clic_opcion_portal(driver, opcion)
     return driver
@@ -1986,16 +1947,12 @@ def cerrar_todo(driver):
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--solo-selenium", action="store_true", help=argparse.SUPPRESS)  # ya es el comportamiento por defecto
-    ap.add_argument("--solo-selenium", action="store_true", help=argparse.SUPPRESS)  # ya es el comportamiento por defecto
     ap.add_argument("--guardar-password", action="store_true",
-                    help="Guardar la contraseña en el Administrador de credenciales de Windows")
                     help="Guardar la contraseña en el Administrador de credenciales de Windows")
     ap.add_argument("--guardar-password-portal", action="store_true",
                     help="Guardar la contraseña del portal de distribuidores")
     ap.add_argument("--verificar-password", action="store_true",
                     help="Ver qué contraseña hay guardada y probarla contra el portal")
-    ap.add_argument("--metricas", action="store_true",
-                    help="Solo mostrar el resumen del CSV (válidos / vacíos / bloqueados)")
     ap.add_argument("--metricas", action="store_true",
                     help="Solo mostrar el resumen del CSV (válidos / vacíos / bloqueados)")
     args = ap.parse_args()
