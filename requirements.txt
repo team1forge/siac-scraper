@@ -3,3 +3,9 @@
 
 pywinauto>=0.6.8,<0.7    # automatización de la bandeja de Windows (instala comtypes y pywin32)
 selenium>=4.11,<5        # incluye Selenium Manager: descarga el driver de Edge/Chrome automáticamente
+keyring>=24,<26          # guarda la contraseña en el Administrador de credenciales de Windows
+openpyxl>=3.1,<4         # lee el Excel con los RUCs (80k.xlsx)
+
+# Solo para --verificar-password (prueba la contraseña contra el portal)
+requests>=2.31,<3
+requests-ntlm>=1.2,<2

@@ -1,0 +1,29 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+env/
+
+# Perfiles de navegador de Selenium (cookies y sesiones)
+perfil_*/
+
+# Datos de clientes: entradas y resultados de los scrapers (RUC, nombres, teléfonos, correos)
+*.csv
+*.xlsx
+*.xls
+
+# Logs y temporales
+*.log
+*.tmp
+~$*
+
+# Credenciales locales (las contraseñas van en el Administrador de credenciales de Windows)
+.env
+*.key
+
+# Editor y sistema
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini

@@ -1,14 +1,17 @@
 """
 toques_y_selenium.py
-1) Conecta la VPN de Ivanti (iconos ocultos -> Abrir -> Conectar -> contraseña).
-2) Espera a que TÚ ingreses el código del autenticador.
-3) Abre el portal de distribuidores en Edge y hace clic en la opción SIAC.
+La VPN la conecta una persona a mano ANTES de ejecutar el script (el script no la toca).
+1) Abre el portal de distribuidores y hace clic en la opción SIAC Único.
+2) Por cada RUC del Excel: busca, extrae los datos al CSV, cierra todo y reabre SIAC Único.
 
 Uso:
-  python toques_y_selenium.py                   # flujo completo: VPN -> token -> portal -> SIAC
-  python toques_y_selenium.py --solo-selenium   # VPN ya conectada: solo portal -> SIAC
-  python toques_y_selenium.py --guardar-password  # 1ra vez: guarda la contraseña de la VPN de forma segura
-  python toques_y_selenium.py --listar          # solo lista las apps de iconos ocultos (sin Selenium)
+  python toques_y_selenium.py                       # con la VPN ya conectada: portal -> SIAC -> lote
+  python toques_y_selenium.py --guardar-password    # 1ra vez: guarda la contraseña de forma segura
+  python toques_y_selenium.py --verificar-password  # prueba la contraseña guardada contra el portal
+  python toques_y_selenium.py --metricas            # resumen del CSV: OK / falta de datos / bloqueo / fallo
+
+Mientras trabaja muestra una pantalla de carga (pantalla_carga.py). Si el programa se cae,
+sale una ventana con cuántos RUCs se extrajeron y el tiempo de trabajo.
 """
 import argparse
 import base64
@@ -18,72 +21,64 @@ import re
 import sys
 import time
 from pathlib import Path
+from urllib.parse import unquote
 
 import keyring
-import psutil
 from pywinauto import Desktop
 from pywinauto.keyboard import send_keys
 from selenium import webdriver
+from selenium.common.exceptions import UnexpectedAlertPresentException
+from selenium.webdriver.common.action_chains import ActionChains
 from selenium.webdriver.common.by import By
 from selenium.webdriver.common.keys import Keys
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import WebDriverWait
 
-# ============================ CONFIG ============================
-# Texto del tooltip del icono que quieres clicar (usa --listar para ver los nombres exactos)
-REGEX_ICONO = re.compile(r"Ivanti Secure Access", re.I)
-TIPO_CLIC = "left"            # "left", "right" o "double"
-# Opción del menú que aparece después del clic en el icono. None = no clicar nada
-REGEX_MENU = re.compile(r"(Abrir|Open) Ivanti Secure Access", re.I)
-ESPERA_ANTES_SELENIUM = 5     # segundos a esperar después del clic (ej. que conecte la VPN)
+from pantalla_carga import HandlerPantalla, PantallaCarga, formato_miles, formato_tiempo
 
-# Ventana de Ivanti que se abre tras el menú
-REGEX_VENTANA_IVANTI = re.compile(r"Ivanti Secure Access", re.I)
-REGEX_BOTON_CONECTAR = re.compile(r"^\s*(Conectar|Connect)\s*$", re.I)       # exacto: no confunde con "Desconectar"
-REGEX_BOTON_DESCONECTAR = re.compile(r"^\s*(Desconectar|Disconnect)\s*$", re.I)
-# Login de la VPN: la contraseña se guarda en el Administrador de credenciales de Windows
+# ============================ CONFIG ============================
+# Login: la contraseña se guarda en el Administrador de credenciales de Windows
 # (python toques_y_selenium.py --guardar-password), NUNCA en este archivo.
 USUARIO_VPN = "D79983538"
-KEYRING_SERVICIO = "ivanti_vpn"
-REGEX_VENTANA_LOGIN = re.compile(r"(Ivanti Secure Access|Conect[aá]ndose a|Connecting to)", re.I)
-TIMEOUT_LOGIN = 15            # segundos esperando el diálogo de usuario/contraseña
+KEYRING_SERVICIO = "ivanti_vpn"   # no cambiar: ahí ya está guardada la contraseña
 PAUSA_TECLA = 0.15            # segundos entre tecla y tecla (súbelo si el diálogo se pierde caracteres)
-ESPERA_FOCO = 3               # segundos antes de empezar a teclear (que el diálogo tome el foco)
-# 2do factor: el código del autenticador lo ingresas TÚ (no se automatiza, es el punto del MFA)
-REGEX_DIALOGO_TOKEN = re.compile(r"(token|credenciales para completar|secundari)", re.I)
-TIMEOUT_TOKEN = 180           # segundos para que ingreses el código del autenticador
-INDICE_CONEXION = 0           # si tienes varias conexiones con botón "Conectar", cuál usar (0 = la primera)
-TIMEOUT_VENTANA = 20          # segundos máximos esperando que aparezca la ventana
-TIMEOUT_CONEXION = 120        # segundos máximos esperando que la VPN quede conectada (incluye login/MFA manual)
-# Respaldo si Ivanti no expone el botón: coordenadas del botón RELATIVAS a la ventana de Ivanti.
-# Obténlas con: python toques_y_selenium.py --capturar-ivanti   (con la ventana de Ivanti abierta)
-COORDS_CONECTAR = (256, 134)  # estimado de tu captura (botón Conectar de la 1ra conexión); verifícalo con --capturar-ivanti
-
-# Nombre del botón ^ (tooltip o nombre interno, según idioma/versión de Windows)
-REGEX_CHEVRON = re.compile(r"(Mostrar [ií]conos ocultos|Show hidden icons|Notification Chevron|Chevron)", re.I)
-# Clase de la ventana de iconos ocultos: Windows 10 / Windows 11
-CLASES_OVERFLOW = ("NotifyIconOverflowWindow", "TopLevelWindowForOverflowXamlIsland")
+ESPERA_FOCO = 1.5               # segundos antes de empezar a teclear (que el diálogo tome el foco)
 
 URL_SELENIUM = "http://portaldistribuidores.tim.com.pe:1616/SitePages/inicio.aspx"
 TEXTO_OPCION = "SIAC Unico"   # opción a buscar y clicar dentro del portal
 TIPO_BUSQUEDA = "Documento Identidad"   # opción del desplegable de búsqueda en SIAC Único
 VALOR_BUSQUEDA = ""           # un solo valor. Vacío = itera el Excel de abajo
 # Excel con los valores a buscar (en la misma carpeta que este script)
-ARCHIVO_VALORES = "RUCS_PORTA_20MAS_100.xlsx"
+ARCHIVO_VALORES = "80k.xlsx"
 COLUMNA_VALORES = None        # None = autodetecta (RUC/documento/DNI); o el nombre o índice de la columna
 HOJA_VALORES = 0              # índice o nombre de la hoja
-PAUSA_ENTRE_BUSQUEDAS = 3     # segundos entre una búsqueda y la siguiente
+PAUSA_ENTRE_BUSQUEDAS = 1.5     # segundos entre una búsqueda y la siguiente
 # Popup "Consulta de Productos" que sale al presionar la lupa
-TIMEOUT_POPUP = 60            # segundos esperando que aparezca el popup
+TIMEOUT_POPUP = 3            # segundos esperando que aparezca el popup
 REGEX_POPUP = re.compile(r"popup|consulta de productos", re.I)
-TIMEOUT_DATOS = 30            # segundos esperando que el popup termine de pintar sus tablas
-ESPERA_DATOS = 2              # segundos entre lectura y lectura del popup
+# Popup "Consulta de Clientes": sale cuando el número tiene varios clientes (RUC, Pasaporte...).
+# Se marca la fila cuyo Tipo Documento es TIPO_DOC_CLIENTE y se presiona Seleccionar
+REGEX_CONSULTA_CLIENTES = re.compile(r"consulta de clientes", re.I)
+TIPO_DOC_CLIENTE = "RUC"
+# Popup de "Alerta" (ej. "Usted no está autorizado para consultar este tipo de producto"):
+# se acepta, el RUC se guarda con datos vacíos y se pasa al siguiente
+REGEX_ALERTA = re.compile(r"no est[aá] autorizad|^\s*alerta\s*$", re.I | re.M)
+TIMEOUT_CIERRE_ALERTA = 3    # segundos esperando que la alerta se cierre tras el clic en Aceptar
+TIMEOUT_DATOS = 3            # segundos esperando que el popup termine de pintar sus tablas
+ESPERA_DATOS = 1              # segundos entre lectura y lectura del popup
+ESPERA_POPUP_VACIO = 2        # segundos con las tablas sin filas para dar el popup por vacío
 CLIC_EN_TOTAL_ACTIVAS = True  # tras leer los totales, clic en el número de activas (abre otro popup)
-ARCHIVO_CSV = "resultado_rucs.csv"
-# El total se repite en cada producto de la misma cuenta: True lo cuenta una sola vez
-AGRUPAR_POR_CUENTA = True
-TIMEOUT_WEB = 40              # segundos esperando la carga del portal / la opción
-TIMEOUT_VENTANA_SIAC = 30     # segundos esperando que SIAC abra su ventana nueva
+TIMEOUT_BOTON_TOTAL = 2    # segundos esperando que el recuadro Total Activas / No Activas esté clicable
+# Productos fijos (Plan HFC, FTTH): su detalle suele terminar en fallo, así que se salta esa fila
+# y se clica la siguiente (ej. la de MOVIL). Solo se usan si no queda ninguna otra fila con líneas.
+REGEX_PRODUCTO_EVITAR = re.compile(r"hfc|ftth", re.I)
+ESPERA_POPUP_DETALLE = 2     # segundos esperando el popup de líneas tras cada intento de clic
+# Título del detalle de líneas (puede abrirse en ventana nueva o dentro del mismo popup)
+REGEX_DETALLE = re.compile(r"l[ií]neas asociadas", re.I)
+ESPERA_TRAS_NUMERO = 2        # segundos en SIAC después de clicar el primer número del detalle
+ARCHIVO_CSV = "resultado_rucs.csv"    # columnas: ruc + CAMPOS_CLIENTE
+TIMEOUT_WEB = 6              # segundos esperando la carga del portal / la opción
+TIMEOUT_VENTANA_SIAC = 5     # segundos esperando que SIAC abra su ventana nueva
 REGEX_VENTANA_SIAC = re.compile(r"siac", re.I)   # título o URL de la ventana de SIAC
 # Dominios donde Edge puede usar tu sesión de Windows (evita el popup de usuario/contraseña)
 AUTH_ALLOWLIST = "*tim.com.pe,portaldistribuidores.tim.com.pe"
@@ -95,332 +90,31 @@ REGEX_DIALOGO_WEB = re.compile(r"(Seguridad de Windows|Windows Security|Iniciar 
 NAVEGADOR = "chrome"          # "chrome" o "edge"
 # Perfil dedicado para conservar cookies/sesión (SSO) entre ejecuciones. None = perfil temporal
 PERFIL_DIR = Path(f"./perfil_{NAVEGADOR}").resolve()
-MANTENER_ABIERTO = True       # deja el navegador abierto al terminar el script
+MANTENER_ABIERTO = False      # True = deja el navegador abierto al terminar el script
+# Si el navegador se cierra a mitad del proceso, se abre de nuevo y se retoma desde el CSV
+MAX_REINICIOS_SIN_AVANCE = 3  # reinicios seguidos sin guardar ningún RUC nuevo antes de rendirse
+MAX_CAIDAS_POR_RUC = 2        # si el navegador se cae N veces con el mismo RUC, lo guardo FALLO y sigo
+PANTALLA_CARGA = True         # ventana de carga en negro y blanco mientras trabaja
 # ================================================================
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(message)s")
 log = logging.getLogger("bandeja")
+_pantalla = PantallaCarga()               # se muestra con _pantalla.iniciar() en el main
 
 
-# ---------------------- bandeja de Windows ----------------------
+# ------------------------ credenciales ------------------------
 def _escritorio():
     return Desktop(backend="uia")
 
 
-def _buscar_boton(contenedor, regex):
-    for boton in contenedor.descendants(control_type="Button"):
-        if regex.search(boton.window_text() or ""):
-            return boton
-    return None
-
-
-def _ventana_overflow_visible():
-    for w in _escritorio().windows():
-        try:
-            if w.class_name() in CLASES_OVERFLOW and w.is_visible():
-                return w
-        except Exception:
-            continue
-    return None
-
-
-def _buscar_chevron(barra):
-    # 1) Por nombre
-    chevron = _buscar_boton(barra, REGEX_CHEVRON)
-    if chevron:
-        return chevron
-    # 2) Por estructura (Windows 10): el ^ es el control de clase "Button" dentro de TrayNotifyWnd
-    try:
-        area = barra.child_window(class_name="TrayNotifyWnd").wrapper_object()
-        for b in area.descendants():
-            if b.class_name() == "Button":
-                return b
-    except Exception as e:
-        log.debug("Búsqueda por estructura falló: %s", e)
-    return None
-
-
-def abrir_iconos_ocultos(timeout=5):
-    """Clic en el botón ^ de la barra de tareas y devuelve la ventana de iconos ocultos."""
-    ya_abierta = _ventana_overflow_visible()
-    if ya_abierta:
-        return ya_abierta
-
-    barra = _escritorio().window(class_name="Shell_TrayWnd")
-    chevron = _buscar_chevron(barra)
-    if chevron is None:
-        nombres = [f"{b.window_text()!r} [{b.class_name()}]" for b in barra.descendants(control_type="Button")]
-        raise RuntimeError(
-            "No encontré el botón 'Mostrar iconos ocultos'. ¿Está activada 'Mostrar siempre todos los iconos "
-            "en el área de notificación'? Botones de la barra: " + ", ".join(nombres)
-        )
-    log.info("[1/8] Bandeja: abriendo iconos ocultos (%s)", chevron.window_text())
-    chevron.click_input()
-
-    fin = time.time() + timeout
-    while time.time() < fin:
-        ventana = _ventana_overflow_visible()
-        if ventana:
-            return ventana
-        time.sleep(0.3)
-    raise RuntimeError("No apareció la ventana de iconos ocultos.")
-
-
-def listar_iconos_ocultos():
-    """Abre los iconos ocultos, imprime las apps encontradas y devuelve la lista de nombres."""
-    ventana = abrir_iconos_ocultos()
-    apps = []
-    for boton in ventana.descendants(control_type="Button"):
-        texto = (boton.window_text() or "").strip()
-        if texto and texto not in apps:
-            apps.append(texto)
-    send_keys("{ESC}")  # cierra la ventana de iconos ocultos
-
-    if not apps:
-        log.warning("No se encontraron apps en iconos ocultos.")
-        return apps
-
-    print(f"\nApps en iconos ocultos ({len(apps)}):")
-    for i, texto in enumerate(apps, 1):
-        # El tooltip suele traer "Nombre\nEstado": se muestra el nombre y el estado entre paréntesis
-        lineas = [l.strip() for l in texto.splitlines() if l.strip()]
-        detalle = f"  ({' | '.join(lineas[1:])})" if len(lineas) > 1 else ""
-        print(f"  {i:>2}. {lineas[0]}{detalle}")
-    print()
-    return apps
-
-
-def clic_menu_contextual(regex, timeout=5):
-    """Busca y clica la opción en el menú que se abre tras el clic en el icono."""
-    vistos = set()
-    fin = time.time() + timeout
-    while time.time() < fin:
-        for w in _escritorio().windows():
-            try:
-                if w.class_name() != "#32768" and w.element_info.control_type != "Menu":
-                    continue
-                for item in w.descendants(control_type="MenuItem"):
-                    texto = item.window_text() or ""
-                    vistos.add(texto)
-                    if regex.search(texto):
-                        log.info("[2/8] Ivanti: opción del menú -> %s", texto)
-                        item.click_input()
-                        return
-            except Exception:
-                continue
-        time.sleep(0.3)
-    send_keys("{ESC}")
-    raise RuntimeError(
-        f"No encontré la opción '{regex.pattern}' en el menú. "
-        f"Opciones vistas: {', '.join(sorted(t for t in vistos if t)) or 'ninguna (el menú no se detectó)'}"
-    )
-
-
-def clic_icono_oculto():
-    ventana = abrir_iconos_ocultos()
-    icono = _buscar_boton(ventana, REGEX_ICONO)
-    if icono is None:
-        disponibles = [b.window_text().splitlines()[0] for b in ventana.descendants(control_type="Button")
-                       if b.window_text()]
-        send_keys("{ESC}")
-        raise RuntimeError(
-            f"No encontré '{REGEX_ICONO.pattern}' en iconos ocultos. "
-            f"Apps disponibles: {', '.join(disponibles) or 'ninguna'}. "
-            "¿La app está abierta y su icono está oculto (no fijado en la barra)?"
-        )
-
-    log.info("[2/8] Ivanti: clic en el icono %s", icono.window_text())
-    if TIPO_CLIC == "double":
-        icono.double_click_input()
-    elif TIPO_CLIC == "right":
-        icono.right_click_input()
-    else:
-        icono.click_input()
-
-    if REGEX_MENU:
-        clic_menu_contextual(REGEX_MENU)
-
-
-# ----------------------- ventana de Ivanti -----------------------
-TIPOS_BOTON = ("Button", "Hyperlink", "SplitButton")
-
-
-def _botones(ventana, regex):
-    """Controles cuyo texto coincide: primero botones/enlaces; si no hay, cualquier control (texto, celda...)."""
-    todos = []
-    for el in ventana.descendants():
-        try:
-            if regex.search(el.window_text() or ""):
-                todos.append(el)
-        except Exception:
-            continue
-    botones = [el for el in todos if el.element_info.control_type in TIPOS_BOTON]
-    return botones or todos
-
-
-def _interfaces_activas():
-    """Nombres de adaptadores de red que están arriba (la VPN crea/levanta uno al conectar)."""
-    return {nombre for nombre, st in psutil.net_if_stats().items() if st.isup}
-
-
-def esperar_ventana_ivanti(timeout=TIMEOUT_VENTANA):
-    fin = time.time() + timeout
-    while time.time() < fin:
-        for w in _escritorio().windows():
-            try:
-                if w.is_visible() and REGEX_VENTANA_IVANTI.search(w.window_text() or ""):
-                    return w
-            except Exception:
-                continue
-        time.sleep(0.5)
-    raise RuntimeError("No apareció la ventana de Ivanti Secure Access Client.")
-
-
-def clic_conectar_ivanti():
-    ventana = esperar_ventana_ivanti()
-    log.info("[3/8] Ivanti: ventana abierta (%s)", ventana.window_text())
-    ventana.set_focus()
-    time.sleep(1)  # que termine de pintar la lista de conexiones
-
-    interfaces_antes = _interfaces_activas()
-    botones = _botones(ventana, REGEX_BOTON_CONECTAR)
-    if botones:
-        if len(botones) > 1:
-            log.info("Hay %d botones Conectar; usando el índice %d (INDICE_CONEXION).", len(botones), INDICE_CONEXION)
-        log.info("[3/8] Ivanti: clic en %s [%s]", botones[INDICE_CONEXION].window_text(),
-                 botones[INDICE_CONEXION].element_info.control_type)
-        botones[INDICE_CONEXION].click_input()
-    elif _botones(ventana, REGEX_BOTON_DESCONECTAR):
-        log.info("[3/8] VPN ya conectada; omito el clic en Conectar.")
-        return
-    elif COORDS_CONECTAR:
-        log.info("No detecté el botón por nombre; clic en coordenadas %s de la ventana.", COORDS_CONECTAR)
-        ventana.click_input(coords=COORDS_CONECTAR)
-    else:
-        controles = [f"{el.element_info.control_type}:{el.window_text()!r}"
-                     for el in ventana.descendants() if el.window_text()][:40]
-        raise RuntimeError(
-            "No encontré el botón Conectar. Controles con texto en la ventana: "
-            + (", ".join(controles) or "ninguno (Ivanti no expone sus controles; usa COORDS_CONECTAR)")
-        )
-    ingresar_password()
-    esperar_token_mfa()
-    log.info("[5/8] Esperando que la VPN quede activa (hasta %s s)...", TIMEOUT_CONEXION)
-
-    fin = time.time() + TIMEOUT_CONEXION
-    while time.time() < fin:
-        nuevas = _interfaces_activas() - interfaces_antes
-        if nuevas:
-            log.info("[5/8] VPN CONECTADA (adaptador: %s).", ", ".join(sorted(nuevas)))
-            return
-        try:
-            if _botones(ventana, REGEX_BOTON_DESCONECTAR):
-                log.info("[5/8] VPN CONECTADA.")
-                return
-        except Exception:
-            pass  # la ventana puede refrescarse o cerrarse mientras conecta
-        time.sleep(2)
-    log.warning("[5/8] No confirmé la VPN en %s s; continúo igual.", TIMEOUT_CONEXION)
-
-
-def _es_password(el):
-    try:
-        return bool(el.element_info.element.CurrentIsPassword)
-    except Exception:
-        return False
-
-
 def _escapar_teclas(texto):
-    """Escapa los caracteres especiales de type_keys (+ ^ % ~ ( ) { } [ ])."""
+    """Escapa los caracteres especiales de send_keys (+ ^ % ~ ( ) { } [ ])."""
     return "".join("{%s}" % c if c in "+^%~(){}[]" else c for c in texto)
-
-
-def esperar_dialogo_login(timeout=TIMEOUT_LOGIN):
-    """Devuelve (ventana, campo_contraseña) del diálogo de login de Ivanti, o (None, None)."""
-    fin = time.time() + timeout
-    while time.time() < fin:
-        for w in _escritorio().windows():
-            try:
-                if not (w.is_visible() and REGEX_VENTANA_LOGIN.search(w.window_text() or "")):
-                    continue
-                edits = w.descendants(control_type="Edit")
-                campo = next((e for e in edits if _es_password(e)), None)
-                if campo is None and len(edits) >= 2:
-                    campo = edits[-1]  # usuario y contraseña: la contraseña es el último campo
-                if campo is not None:
-                    return w, campo
-            except Exception:
-                continue
-        time.sleep(0.5)
-    return None, None
-
-
-def ingresar_password():
-    ventana, campo = esperar_dialogo_login()
-    if campo is None:
-        log.info("[4/8] Ivanti no pidió contraseña; continúo.")
-        return
-
-    password = keyring.get_password(KEYRING_SERVICIO, USUARIO_VPN)
-    if not password:
-        raise RuntimeError(
-            f"No hay contraseña guardada para {USUARIO_VPN}. "
-            "Ejecuta primero: python toques_y_selenium.py --guardar-password"
-        )
-
-    log.info("[4/8] Ivanti: ingresando contraseña de la VPN...")
-    campo.click_input()
-    campo.type_keys("^a{BACKSPACE}", pause=0.02)            # limpia el campo por si tenía algo
-    campo.type_keys(_escapar_teclas(password), with_spaces=True, pause=0.02)
-    del password
-
-    botones = _botones(ventana, REGEX_BOTON_CONECTAR)
-    if botones:
-        botones[0].click_input()
-    else:
-        send_keys("{ENTER}")
-    log.info("[4/8] Ivanti: contraseña enviada.")
-
-
-def esperar_token_mfa(timeout=TIMEOUT_TOKEN):
-    """Si Ivanti pide el código del autenticador, espera a que TÚ lo ingreses."""
-    fin_deteccion = time.time() + TIMEOUT_LOGIN
-    dialogo = None
-    while time.time() < fin_deteccion and dialogo is None:
-        for w in _escritorio().windows():
-            try:
-                if not (w.is_visible() and REGEX_VENTANA_LOGIN.search(w.window_text() or "")):
-                    continue
-                textos = " ".join(el.window_text() or "" for el in w.descendants())
-                if REGEX_DIALOGO_TOKEN.search(textos):
-                    dialogo = w
-                    break
-            except Exception:
-                continue
-        if dialogo is None:
-            time.sleep(0.5)
-
-    if dialogo is None:
-        return  # no pidió segundo factor
-
-    log.info("[5/8] >> TU TURNO: ingresa el código del autenticador y dale Conectar.")
-    log.info(">> Esperando hasta %s s...", TIMEOUT_TOKEN)
-    fin = time.time() + timeout
-    while time.time() < fin:
-        try:
-            if not dialogo.is_visible():   # el diálogo se cierra al aceptar el código
-                log.info("[5/8] Código ingresado; continúo.")
-                return
-        except Exception:
-            log.info("[5/8] Código ingresado; continúo.")
-            return
-        time.sleep(1)
-    log.warning("[5/8] Se agotó el tiempo esperando el código; continúo igual.")
 
 
 def guardar_password():
     import getpass
-    pwd = getpass.getpass(f"Contraseña de la VPN para {USUARIO_VPN} (no se mostrará): ")
+    pwd = getpass.getpass(f"Contraseña para {USUARIO_VPN} (no se mostrará): ")
     if not pwd:
         print("Contraseña vacía; no se guardó nada.")
         return
@@ -428,22 +122,27 @@ def guardar_password():
     print("Guardada en el Administrador de credenciales de Windows.")
 
 
-def capturar_coords_ivanti():
-    """Muestra en vivo la posición del mouse relativa a la ventana de Ivanti. Ctrl+C para salir."""
-    import win32api  # viene con pywin32 (dependencia de pywinauto)
-    ventana = esperar_ventana_ivanti(timeout=5)
-    print("Pon el mouse sobre el botón Conectar (sin hacer clic). Ctrl+C para terminar.\n")
-    try:
-        while True:
-            r = ventana.rectangle()
-            x, y = win32api.GetCursorPos()
-            print(f"\rCOORDS_CONECTAR = ({x - r.left}, {y - r.top})      ", end="", flush=True)
-            time.sleep(0.1)
-    except KeyboardInterrupt:
-        print("\nCopia el último valor en COORDS_CONECTAR (sección CONFIG).")
-
-
 # -------------------------- Selenium --------------------------
+_driver_activo = None                     # el navegador abierto por abrir_selenium()
+_siac_autenticado = False                 # True tras el 1er login en SIAC; se reinicia con cada navegador nuevo
+
+
+class NavegadorCerrado(RuntimeError):
+    """El navegador (o el driver) se cerró: hay que abrirlo de nuevo y retomar."""
+
+
+def _driver_vivo(driver):
+    """True si el navegador sigue abierto y responde."""
+    if driver is None:
+        return False
+    try:
+        return bool(driver.window_handles)
+    except UnexpectedAlertPresentException:
+        return True                           # hay un alert() abierto, pero el navegador vive
+    except Exception:
+        return False                          # sesión inválida, chromedriver muerto, sin ventanas...
+
+
 def abrir_selenium(url=URL_SELENIUM, navegar=True):
     if NAVEGADOR == "edge":
         opts = webdriver.EdgeOptions()
@@ -463,7 +162,10 @@ def abrir_selenium(url=URL_SELENIUM, navegar=True):
         opts.add_experimental_option("detach", True)
 
     # Selenium 4.6+ descarga el driver solo (Selenium Manager)
+    global _driver_activo, _siac_autenticado
     driver = webdriver.Edge(options=opts) if NAVEGADOR == "edge" else webdriver.Chrome(options=opts)
+    _driver_activo = driver               # para cerrarlo al final aunque el flujo falle
+    _siac_autenticado = False             # navegador nuevo: SIAC pedirá credenciales otra vez
     if navegar:
         driver.get(url)
         WebDriverWait(driver, TIMEOUT_WEB).until(EC.presence_of_element_located((By.TAG_NAME, "body")))
@@ -514,6 +216,16 @@ OPCIONES_BUSQUEDA = ("Teléfono", "Telefono", "Cuenta", "Customer Id", "ICCID", 
 
 def _buscar_toggle(driver):
     """El botón del desplegable de tipo de búsqueda (no el menú del usuario)."""
+    # 0) Un botón/desplegable cuyo texto ES un tipo de búsqueda (en la ficha del cliente
+    #    hay muchos textos con "Cuenta"; así no confunde una etiqueta con el botón)
+    opciones = {_normaliza(o) for o in OPCIONES_BUSQUEDA}
+    for el in driver.find_elements(By.XPATH, "//button | //*[contains(@class,'dropdown-toggle')]"
+                                             " | //*[@data-toggle='dropdown']"):
+        try:
+            if el.is_displayed() and _normaliza(" ".join(el.text.split())) in opciones:
+                return el
+        except Exception:
+            continue
     # 1) Por su texto actual: es el único que muestra un tipo de búsqueda
     for opcion in OPCIONES_BUSQUEDA:
         xp = _xpath_texto(("button", "a", "span", "div"), opcion)
@@ -575,7 +287,8 @@ def seleccionar_tipo_busqueda(driver, texto=TIPO_BUSQUEDA):
     except Exception:
         driver.execute_script("arguments[0].click();", opcion)
     time.sleep(1)
-    nuevo = _buscar_toggle(driver).text.strip()
+    toggle = _buscar_toggle(driver)
+    nuevo = toggle.text.strip() if toggle is not None else ""
     if _normaliza(texto) in _normaliza(nuevo):
         log.info("[8/8] LISTO: el tipo de búsqueda cambió de %r a %r", actual, nuevo)
     else:
@@ -673,7 +386,7 @@ def leer_valores(ruta=ARCHIVO_VALORES, columna=COLUMNA_VALORES, hoja=HOJA_VALORE
         v = str(v).strip()
         return v[:-2] if v.endswith(".0") else v    # openpyxl devuelve los números como 20123456789.0
 
-    valores, vistos = [], []
+    valores, vistos = [], set()
     primera = cabecera[idx] if idx < len(cabecera) else ""
     if primera.replace(" ", "").isdigit() and len(primera) >= 8:
         valores.append(limpiar(primera))            # el archivo no tenía encabezados
@@ -683,7 +396,7 @@ def leer_valores(ruta=ARCHIVO_VALORES, columna=COLUMNA_VALORES, hoja=HOJA_VALORE
             continue
         v = limpiar(fila[idx])
         if v and v not in vistos:
-            vistos.append(v)
+            vistos.add(v)
             valores.append(v)
     wb.close()
 
@@ -716,6 +429,9 @@ def esperar_popup(driver, handles_antes, timeout=TIMEOUT_POPUP):
             try:
                 driver.switch_to.window(h)
                 nuevo = h
+                if _texto_alerta(driver):             # la ventana nueva es una alerta: no espero más
+                    log.info("[8/8] Ventana nueva con alerta: %s", driver.current_url)
+                    return h
                 if REGEX_POPUP.search(driver.current_url) or REGEX_POPUP.search(driver.title or ""):
                     log.info("[8/8] Popup detectado: %s", driver.current_url)
                     return h
@@ -729,34 +445,530 @@ def esperar_popup(driver, handles_antes, timeout=TIMEOUT_POPUP):
     return None
 
 
+def _filas_con_datos(tabla):
+    return [f for f in tabla.find_elements(By.XPATH, ".//tbody/tr") if f.find_elements(By.TAG_NAME, "td")]
+
+
+def _tablas_servicios(driver):
+    """Tablas de servicios del popup: [(encabezados, filas), ...].
+
+    La tabla tiene scroll propio: a veces el encabezado y el cuerpo son dos <table>
+    distintas (encabezado fijo arriba). En ese caso las filas salen de la tabla siguiente.
+    """
+    tablas = []
+    for tabla in driver.find_elements(By.TAG_NAME, "table"):
+        try:
+            cabecera = [" ".join(th.text.split()) for th in tabla.find_elements(By.TAG_NAME, "th")]
+            if not any("total activas" in _normaliza(h) for h in cabecera):
+                continue
+            filas = _filas_con_datos(tabla)
+            if not filas:
+                siguiente = tabla.find_elements(By.XPATH, "following::table[1]")
+                # solo si es el cuerpo (sin encabezados visibles), no la tabla de otra sección
+                if siguiente and not any(th.text.strip() for th in siguiente[0].find_elements(By.TAG_NAME, "th")):
+                    filas = _filas_con_datos(siguiente[0])
+            tablas.append((cabecera, filas))
+        except Exception:
+            continue                          # la tabla se repintó mientras la leía
+    return tablas
+
+
+REGEX_SIN_DATOS = re.compile(r"no existen datos|no hay datos|sin datos|ning[uú]n dato", re.I)
+
+
+def _popup_sin_datos(driver):
+    """True si la tabla de servicios POST-PAGO ya cargó y solo dice "No existen datos"."""
+    tablas = _tablas_servicios(driver)
+    if not tablas:
+        return False
+    try:
+        for _, filas in tablas:
+            textos = [" ".join(f.text.split()) for f in filas]
+            if not textos or not all(REGEX_SIN_DATOS.search(t) for t in textos):
+                return False
+    except Exception:
+        return False                          # se repintó mientras la leía
+    return True
+
+
+def _tablas_sin_filas(driver):
+    """True si las tablas de servicios están cargadas pero sin ninguna fila con texto
+    (pasa cuando el documento no tiene productos: solo se ven los encabezados)."""
+    tablas = _tablas_servicios(driver)
+    if not tablas:
+        return False
+    try:
+        return all(not any(f.text.strip() for f in filas) for _, filas in tablas)
+    except Exception:
+        return False                          # se repintó mientras la leía
+
+
+def _indice_activas(cabecera):
+    return next((j for j, h in enumerate(cabecera)
+                 if "total activas" in _normaliza(h) and "no activas" not in _normaliza(h)), None)
+
+
+def _indice_no_activas(cabecera):
+    return next((j for j, h in enumerate(cabecera) if "total no activas" in _normaliza(h)), None)
+
+
+def _campo_celda(celda):
+    """Lo que se clica: el enlace que envuelve el número (href="javascript:OpenDetail(...)"),
+    si no el <input> habilitado con el número, si no la celda misma.
+    (El input puede venir deshabilitado: un clic en él no llega al enlace.)"""
+    enlaces = celda.find_elements(By.XPATH, ".//a | ./ancestor::a[1]")
+    if enlaces:
+        return enlaces[0]
+    campos = celda.find_elements(By.TAG_NAME, "input")
+    if campos and campos[0].is_enabled():
+        return campos[0]
+    return celda
+
+
+def _campo_primera_fila(driver, clave, fila=0):
+    """Vuelve a ubicar el recuadro "activas" o "no_activas" de esa fila (sin referencias viejas).
+    Devuelve el elemento si está visible y habilitado, o None."""
+    for cabecera, filas in _tablas_servicios(driver):
+        i = _indice_activas(cabecera) if clave == "activas" else _indice_no_activas(cabecera)
+        if i is None or len(filas) <= fila:
+            continue
+        try:
+            celdas = filas[fila].find_elements(By.TAG_NAME, "td")
+            if len(celdas) <= i:
+                continue
+            campo = _campo_celda(celdas[i])
+            if campo.is_displayed():
+                return campo
+            if celdas[i].is_displayed():
+                return celdas[i]              # el enlace no tiene tamaño propio: clic en la celda
+        except Exception:
+            continue                          # se repintó mientras lo buscaba
+    return None
+
+
+def esperar_boton_total(driver, clave, fila=0, timeout=TIMEOUT_BOTON_TOTAL):
+    """Espera hasta que el recuadro de esa fila esté listo para clicarlo."""
+    fin = time.time() + timeout
+    while time.time() < fin:
+        campo = _campo_primera_fila(driver, clave, fila)
+        if campo is not None:
+            return campo
+        time.sleep(0.5)
+    return None
+
+
+# Qué eventos tiene el recuadro (para el log): HTML propio, de la celda y handlers de jQuery
+_JS_DESCRIBIR = r"""
+const el = arguments[0], td = el.closest('td'), tr = el.closest('tr');
+const ev = x => { try { const d = window.jQuery && jQuery._data(x, 'events');
+                        return d ? Object.keys(d).join(',') : ''; } catch (e) { return ''; } };
+return {
+  html: el.outerHTML.slice(0, 400),
+  td: td ? td.outerHTML.slice(0, 400) : '',
+  eventos_input: ev(el), eventos_td: td ? ev(td) : '', eventos_tr: tr ? ev(tr) : '',
+};
+"""
+
+# Dispara la secuencia completa de eventos de mouse sobre el elemento (algunos sitios solo
+# escuchan mousedown/mouseup o dblclick, no click)
+_JS_EVENTOS_MOUSE = r"""
+const el = arguments[0];
+for (const tipo of ['mouseover', 'mousedown', 'focus', 'mouseup', 'click', 'dblclick']) {
+  const e = tipo === 'focus' ? new FocusEvent('focus')
+          : new MouseEvent(tipo, {bubbles: true, cancelable: true, view: window, detail: tipo === 'dblclick' ? 2 : 1});
+  el.dispatchEvent(e);
+}
+"""
+
+
+def _aparecio_detalle(driver, handles_antes, handle_popup):
+    """Detecta el popup de líneas: una ventana nueva, o el mismo popup mostrando "Líneas asociadas"
+    (a veces SIAC lo abre dentro de la misma ventana). Devuelve el handle o None."""
+    nuevas = set(driver.window_handles) - set(handles_antes)
+    if nuevas:
+        return nuevas.pop()
+    try:
+        driver.switch_to.window(handle_popup)
+        texto = driver.execute_script(_JS_TEXTO_VISIBLE) or ""
+        if REGEX_DETALLE.search(texto):
+            return handle_popup
+    except Exception:
+        pass
+    return None
+
+
+def clic_total_y_esperar_popup(driver, clave, handles_antes, fila=0):
+    """Clic en el recuadro de esa fila probando varias formas de clic.
+
+    Después de cada intento espera ESPERA_POPUP_DETALLE s a que aparezca el detalle;
+    solo prueba la siguiente forma si no apareció (así no abre dos popups).
+    Devuelve el handle donde quedó el detalle, o None."""
+    handle_popup = driver.current_window_handle
+
+    campo = esperar_boton_total(driver, clave, fila)
+    if campo is None:
+        log.warning("[8/8] No encontré el recuadro de la fila %d para clicarlo.", fila + 1)
+        return None
+    try:
+        info = driver.execute_script(_JS_DESCRIBIR, campo)
+        log.info("[8/8] Recuadro: %s", info["html"])
+        log.info("[8/8] Celda:    %s", info["td"])
+        log.info("[8/8] Eventos jQuery -> input: %r | td: %r | tr: %r",
+                 info["eventos_input"], info["eventos_td"], info["eventos_tr"])
+    except Exception:
+        pass
+
+    def celda(el):
+        return el.find_element(By.XPATH, "./ancestor-or-self::td[1]")
+
+    def ejecutar_enlace(el):
+        """Corre el JavaScript del enlace (ej. OpenDetail('57268085','01','','A','MOVIL','18'))."""
+        enlaces = el.find_elements(By.XPATH, "./ancestor-or-self::a[1] | .//a")
+        href = (enlaces[0].get_attribute("href") or "") if enlaces else ""
+        if not href.lower().startswith("javascript:"):
+            raise RuntimeError("el recuadro no tiene enlace javascript:")
+        codigo = unquote(href[len("javascript:"):])     # Chrome puede devolverlo con %20, %27...
+        log.info("[8/8] Ejecutando el enlace del recuadro: %s", codigo)
+        driver.execute_script(codigo)
+
+    intentos = (
+        ("enlace OpenDetail", ejecutar_enlace),
+        ("clic normal", lambda el: el.click()),
+        ("clic con el mouse", lambda el: ActionChains(driver).move_to_element(el).pause(0.3).click().perform()),
+        ("foco + ENTER", lambda el: (el.click(), el.send_keys(Keys.ENTER))),
+        ("eventos de mouse completos", lambda el: driver.execute_script(_JS_EVENTOS_MOUSE, el)),
+        ("clic por JavaScript", lambda el: driver.execute_script("arguments[0].click();", el)),
+        ("clic en la celda", lambda el: ActionChains(driver).move_to_element(celda(el)).pause(0.3).click().perform()),
+        ("doble clic", lambda el: ActionChains(driver).double_click(el).perform()),
+    )
+    for nombre, clic in intentos:
+        driver.switch_to.window(handle_popup)
+        campo = esperar_boton_total(driver, clave, fila)
+        if campo is None:
+            log.warning("[8/8] El recuadro de la fila %d desapareció.", fila + 1)
+            return _aparecio_detalle(driver, handles_antes, handle_popup)
+        driver.execute_script("arguments[0].scrollIntoView({block:'center'});", campo)
+        time.sleep(0.5)
+        try:
+            clic(campo)
+        except Exception as e:
+            log.info("[8/8] %s falló (%s); pruebo otra forma.", nombre, type(e).__name__)
+            continue
+        log.info("[8/8] %s hecho; espero el popup (hasta %s s)...", nombre.capitalize(), ESPERA_POPUP_DETALLE)
+        fin = time.time() + ESPERA_POPUP_DETALLE
+        while time.time() < fin:
+            texto = _alerta_nativa(driver)
+            if texto is not None:
+                log.warning("[8/8] Salió una alerta al clicar: %r", texto)
+            destino = _aparecio_detalle(driver, handles_antes, handle_popup)
+            if destino:
+                donde = "misma ventana" if destino == handle_popup else "ventana nueva"
+                log.info("[8/8] Detalle abierto (%s) con %s.", donde, nombre)
+                return destino
+            time.sleep(0.5)
+        log.info("[8/8] Con %s no se abrió el popup; pruebo otra forma.", nombre)
+    return None
+
+
+def esperar_primera_fila(driver, timeout=TIMEOUT_DATOS):
+    """Espera a que la 1ra fila de productos tenga Producto y Total Activas y la imprime.
+
+    Devuelve una lista con el producto y los totales de cada fila de la tabla:
+    [(producto, activas, no_activas), ...] (no_activas es 0 si la tabla no tiene esa columna);
+    None si no cargó a tiempo."""
+    log.info("[8/8] Esperando la primera fila de productos (hasta %s s)...", timeout)
+    fin = time.time() + timeout
+    while time.time() < fin:
+        for cabecera, filas in _tablas_servicios(driver):
+            i_act = _indice_activas(cabecera)
+            if i_act is None or not filas:
+                continue
+            try:
+                celdas = filas[0].find_elements(By.TAG_NAME, "td")
+                if len(celdas) <= i_act:
+                    continue
+                valores = [_valor_celda(c) for c in celdas]
+            except Exception:
+                continue                      # se repintó; reintento
+            if not (valores[0] and valores[i_act]):
+                continue                      # todavía sin datos
+
+            print("\nPrimera fila de productos:")
+            for j, v in enumerate(valores):
+                nombre = cabecera[j] if j < len(cabecera) and cabecera[j] else f"col {j}"
+                print(f"  {nombre:<20} {v}")
+            print()
+
+            i_no = _indice_no_activas(cabecera)
+            i_prod = next((j for j, h in enumerate(cabecera) if "producto" in _normaliza(h)), 0)
+            totales = []
+            for fila in filas:
+                try:
+                    tds = fila.find_elements(By.TAG_NAME, "td")
+                    prod = " ".join(_valor_celda(tds[i_prod]).split()) if i_prod < len(tds) else ""
+                    act = _a_entero(_valor_celda(tds[i_act])) if i_act < len(tds) else None
+                    no = _a_entero(_valor_celda(tds[i_no])) if i_no is not None and i_no < len(tds) else None
+                except Exception:
+                    prod, act, no = "", None, None    # fila repintada a mitad de la lectura
+                totales.append((prod, act or 0, no or 0))
+            return totales
+        time.sleep(1)
+
+    log.warning("[8/8] No detecté la primera fila en %s s.", timeout)
+    return None
+
+
 def _leer_tablas(driver):
     """Una pasada sobre las tablas del popup: [(clave_cuenta, activas, no_activas), ...]."""
     filas_datos = []
-    for i, tabla in enumerate(driver.find_elements(By.TAG_NAME, "table")):
-        try:
-            cabecera = [_normaliza(" ".join(th.text.split()))
-                        for th in tabla.find_elements(By.TAG_NAME, "th")]
-        except Exception:
-            continue
-
-        i_act = next((j for j, h in enumerate(cabecera) if "total activas" in h), None)
+    for i, (cabecera, filas) in enumerate(_tablas_servicios(driver)):
+        cabecera = [_normaliza(h) for h in cabecera]
+        i_act = _indice_activas(cabecera)
         i_no = next((j for j, h in enumerate(cabecera) if "total no activas" in h), None)
         if i_act is None or i_no is None:
             continue                       # no es una tabla de servicios
         i_cta = next((j for j, h in enumerate(cabecera) if "cuenta" in h), None)
 
-        for fila in tabla.find_elements(By.XPATH, ".//tbody/tr"):
-            celdas = fila.find_elements(By.TAG_NAME, "td")
-            if len(celdas) <= max(i_act, i_no):
-                continue
-            act = _a_entero(_valor_celda(celdas[i_act]))
-            no = _a_entero(_valor_celda(celdas[i_no]))
+        for fila in filas:
+            try:
+                celdas = fila.find_elements(By.TAG_NAME, "td")
+                if len(celdas) <= max(i_act, i_no):
+                    continue
+                act = _a_entero(_valor_celda(celdas[i_act]))
+                no = _a_entero(_valor_celda(celdas[i_no]))
+            except Exception:
+                continue                   # fila repintada a mitad de la lectura
             if act is None and no is None:
                 continue
             cuenta = _valor_celda(celdas[i_cta]) if i_cta is not None else str(len(filas_datos))
             filas_datos.append((f"{i}|{cuenta}", act or 0, no or 0))
 
     return filas_datos
+
+
+# Texto visible de la página y de sus iframes (la alerta puede venir dentro de uno)
+_JS_TEXTO_VISIBLE = r"""
+let t = document.body ? document.body.innerText : '';
+for (const f of document.querySelectorAll('iframe')) {
+  try { t += '\n' + f.contentDocument.body.innerText; } catch (e) {}
+}
+return t;
+"""
+
+
+def _texto_alerta(driver):
+    """El mensaje de la alerta si la ventana ACTUAL muestra una, o "" si no."""
+    try:
+        texto = driver.execute_script(_JS_TEXTO_VISIBLE) or ""
+    except Exception:
+        return ""
+    if not REGEX_ALERTA.search(texto):
+        return ""
+    lineas = [l.strip() for l in texto.splitlines() if l.strip()]
+    return next((l for l in lineas if REGEX_ALERTA.search(l) and _normaliza(l) != "alerta"), "Alerta")
+
+
+def _alerta_nativa(driver):
+    """Si hay un alert() de JavaScript abierto, lo acepta y devuelve su texto; si no, None."""
+    try:
+        alerta = driver.switch_to.alert
+        texto = alerta.text or "Alerta"
+        alerta.accept()
+        return texto
+    except Exception:
+        return None
+
+
+def buscar_ventana_alerta(driver, excluir=()):
+    """Recorre las ventanas abiertas (menos las excluidas) buscando la alerta.
+    Devuelve (handle, mensaje) y deja el driver en esa ventana, o (None, "")."""
+    for h in driver.window_handles:
+        if h in excluir:
+            continue
+        try:
+            driver.switch_to.window(h)
+        except Exception:
+            continue                          # se cerró mientras recorría
+        mensaje = _texto_alerta(driver)
+        if mensaje:
+            return h, mensaje
+    return None, ""
+
+
+def esperar_contenido_popup(driver, popup, excluir, timeout=TIMEOUT_DATOS):
+    """Espera a que aparezcan las tablas del popup o una alerta (en cualquier ventana menos
+    las de 'excluir', ej. SIAC y el portal).
+
+    Devuelve ("datos", "", popup)
+    | ("vacio", "", popup) si dice "No existen datos" o las tablas siguen sin filas ESPERA_POPUP_VACIO s
+    | ("clientes", "", popup) si es la lista "Consulta de Clientes"
+    | ("alerta", mensaje, handle_alerta) | ("nativa", mensaje, None)
+    | (None, "", popup) si se agotó el tiempo.
+    """
+    fin = time.time() + timeout
+    vacio_desde = None                        # desde cuándo las tablas se ven sin filas
+    while time.time() < fin:
+        texto = _alerta_nativa(driver)
+        if texto is not None:
+            return "nativa", texto, None
+
+        h, mensaje = buscar_ventana_alerta(driver, excluir=excluir)
+        if h:
+            return "alerta", mensaje, h
+
+        if popup in driver.window_handles:
+            try:
+                driver.switch_to.window(popup)
+                if _leer_tablas(driver):
+                    return "datos", "", popup
+                if _popup_sin_datos(driver):
+                    return "vacio", "", popup
+                if REGEX_CONSULTA_CLIENTES.search(driver.execute_script(_JS_TEXTO_VISIBLE) or ""):
+                    return "clientes", "", popup
+                if _tablas_sin_filas(driver):
+                    # puede estar cargando: solo lo doy por vacío si sigue así unos segundos
+                    vacio_desde = vacio_desde or time.time()
+                    if time.time() - vacio_desde >= ESPERA_POPUP_VACIO:
+                        return "vacio", "", popup
+                else:
+                    vacio_desde = None
+            except Exception:
+                pass
+        time.sleep(1)
+    return None, "", popup
+
+
+def _fila_cliente(driver, tipo=TIPO_DOC_CLIENTE):
+    """En "Consulta de Clientes": la fila (<tr>) que tiene una celda exactamente igual a 'tipo'."""
+    objetivo = _normaliza(tipo)
+    for fila in driver.find_elements(By.XPATH, "//tbody/tr"):
+        try:
+            celdas = [_normaliza(" ".join(td.text.split())) for td in fila.find_elements(By.TAG_NAME, "td")]
+            if objetivo in celdas and fila.is_displayed():
+                return fila
+        except Exception:
+            continue                          # se repintó mientras la leía
+    return None
+
+
+def elegir_cliente_ruc(driver, popup, timeout=TIMEOUT_DATOS):
+    """En "Consulta de Clientes": marca la fila con Tipo Documento = RUC y presiona Seleccionar.
+    Devuelve el handle donde queda "Consulta de Productos" (la misma ventana u otra nueva),
+    o None si no hay fila con RUC o no se pudo seleccionar."""
+    driver.switch_to.window(popup)
+    fin = time.time() + timeout
+    fila = None
+    while time.time() < fin and fila is None:
+        fila = _fila_cliente(driver)
+        if fila is None:
+            time.sleep(1)
+    if fila is None:
+        log.warning("[8/8] Consulta de Clientes: no hay ninguna fila con Tipo Documento %r.", TIPO_DOC_CLIENTE)
+        return None
+
+    log.info("[8/8] Consulta de Clientes: marco la fila -> %s", " | ".join(fila.text.split("\n")))
+    radios = fila.find_elements(By.XPATH, ".//input[@type='radio' or @type='checkbox']")
+    marca = radios[0] if radios else fila.find_elements(By.TAG_NAME, "td")[0]
+    driver.execute_script("arguments[0].scrollIntoView({block:'center'});", marca)
+    try:
+        marca.click()
+    except Exception:
+        driver.execute_script("arguments[0].click();", marca)   # radio oculto por el estilo
+    time.sleep(0.5)
+    if radios and not radios[0].is_selected():
+        driver.execute_script("arguments[0].checked = true; arguments[0].dispatchEvent(new Event('change', {bubbles: true}));"
+                              " arguments[0].dispatchEvent(new MouseEvent('click', {bubbles: true}));", radios[0])
+
+    xp = (_xpath_texto(("button", "a"), "seleccionar") +
+          " | //input[contains(translate(@value,'SELECCIONAR','seleccionar'),'seleccionar')]")
+    botones = [b for b in driver.find_elements(By.XPATH, xp) if b.is_displayed()]
+    if not botones:
+        log.warning("[8/8] Consulta de Clientes: no encontré el botón Seleccionar.")
+        return None
+    antes = driver.window_handles
+    log.info("[8/8] Consulta de Clientes: clic en Seleccionar.")
+    try:
+        botones[0].click()
+    except Exception:
+        driver.execute_script("arguments[0].click();", botones[0])
+
+    # Consulta de Productos puede cargar en esta misma ventana o abrir otra
+    fin = time.time() + TIMEOUT_POPUP
+    while time.time() < fin:
+        _alerta_nativa(driver)
+        nuevas = [h for h in driver.window_handles if h not in antes]
+        if nuevas:
+            driver.switch_to.window(nuevas[-1])
+            log.info("[8/8] Consulta de Productos abierta en una ventana nueva.")
+            return nuevas[-1]
+        if popup in driver.window_handles:
+            try:
+                driver.switch_to.window(popup)
+                if not REGEX_CONSULTA_CLIENTES.search(driver.execute_script(_JS_TEXTO_VISIBLE) or ""):
+                    log.info("[8/8] Consulta de Productos cargó en la misma ventana.")
+                    return popup
+            except Exception:
+                pass                          # está navegando
+        time.sleep(1)
+    log.warning("[8/8] Consulta de Clientes: tras Seleccionar no apareció Consulta de Productos.")
+    return None
+
+
+_XPATH_ACEPTAR = (_xpath_texto(("button", "a", "span", "div"), "aceptar") +
+                  " | //input[contains(translate(@value,'ACEPTR','aceptr'),'aceptar')]")
+
+
+def aceptar_alerta(driver, handle_alerta, timeout=10):
+    """En la ventana de la alerta: busca el botón Aceptar (también en iframes) y le hace clic.
+    Si no lo encuentra o la ventana no se cierra, la cierra directamente."""
+    driver.switch_to.window(handle_alerta)
+    log.info("[8/8] Alerta: controlando la ventana %r | %s", driver.title, driver.current_url)
+
+    boton = _buscar_en_frames(driver, _XPATH_ACEPTAR, timeout=timeout)
+    if boton is None:
+        visibles = [e.text.strip() for e in driver.find_elements(By.XPATH, "//button | //a | //input")
+                    if e.is_displayed() and e.text.strip()][:15]
+        log.warning("[8/8] Alerta: no encontré 'Aceptar'. Botones visibles: %s", ", ".join(visibles) or "ninguno")
+    else:
+        # el xpath puede devolver el span de adentro: subo al botón/enlace si lo hay
+        padre = boton.find_elements(By.XPATH, "./ancestor-or-self::*[self::button or self::a][1]")
+        boton = padre[0] if padre else boton
+        log.info("[8/8] Alerta: botón encontrado (%s %r); clic...", boton.tag_name, boton.text.strip())
+        try:
+            boton.click()
+        except Exception:
+            driver.execute_script("arguments[0].click();", boton)
+        log.info("[8/8] Alerta: clic en Aceptar. Esperando que se cierre (hasta %s s)...",
+                 TIMEOUT_CIERRE_ALERTA)
+        if _esperar_cierre_alerta(driver, handle_alerta, TIMEOUT_CIERRE_ALERTA):
+            log.info("[8/8] Alerta: cerrada.")
+            return
+
+    # no se cerró sola (o no hubo botón): la cierro yo y confirmo que desapareció
+    try:
+        driver.switch_to.window(handle_alerta)
+        driver.close()
+        log.info("[8/8] Alerta: no se cerró sola; la cerré desde el navegador.")
+    except Exception:
+        pass
+    if not _esperar_cierre_alerta(driver, handle_alerta, 5):
+        log.warning("[8/8] Alerta: la ventana sigue abierta; continúo igual.")
+
+
+def _esperar_cierre_alerta(driver, handle_alerta, timeout):
+    """True cuando la ventana de la alerta desaparece (o deja de mostrar la alerta)."""
+    fin = time.time() + timeout
+    while time.time() < fin:
+        if handle_alerta not in driver.window_handles:
+            return True
+        try:
+            driver.switch_to.window(handle_alerta)
+            if not _texto_alerta(driver):         # la misma ventana siguió a otra página
+                return True
+        except Exception:
+            return True                           # se cerró mientras la consultaba
+        time.sleep(0.5)
+    return False
 
 
 def extraer_totales(driver, timeout=TIMEOUT_DATOS):
@@ -785,32 +997,6 @@ def extraer_totales(driver, timeout=TIMEOUT_DATOS):
     return filas
 
 
-def elementos_activas(driver, solo_positivos=True):
-    """Los campos 'Total Activas' del popup, para hacerles clic: [(elemento, valor), ...]."""
-    objetivos = []
-    for tabla in driver.find_elements(By.TAG_NAME, "table"):
-        try:
-            cabecera = [_normaliza(" ".join(th.text.split()))
-                        for th in tabla.find_elements(By.TAG_NAME, "th")]
-        except Exception:
-            continue
-        i_act = next((j for j, h in enumerate(cabecera)
-                      if "total activas" in h and "no activas" not in h), None)
-        if i_act is None:
-            continue
-        for fila in tabla.find_elements(By.XPATH, ".//tbody/tr"):
-            celdas = fila.find_elements(By.TAG_NAME, "td")
-            if len(celdas) <= i_act:
-                continue
-            celda = celdas[i_act]
-            valor = _a_entero(_valor_celda(celda)) or 0
-            if solo_positivos and valor <= 0:
-                continue                      # un 0 no tiene detalle que mostrar
-            campos = celda.find_elements(By.TAG_NAME, "input")
-            objetivos.append((campos[0] if campos else celda, valor))
-    return objetivos
-
-
 def inspeccionar_popup(driver, max_filas=3):
     """Registra en el log qué trae el popup: título, columnas y primeras filas."""
     log.info("[8/8] Detalle -> %r | %s", driver.title, driver.current_url)
@@ -829,26 +1015,107 @@ def inspeccionar_popup(driver, max_filas=3):
                 log.info("[8/8]     %s", " | ".join(celdas))
 
 
-def abrir_detalle_activas(driver, handle_popup):
-    """Clic en el número de Total Activas; devuelve el handle del segundo popup."""
-    objetivos = elementos_activas(driver)
-    if not objetivos:
-        log.info("[8/8] Ninguna fila con activas > 0; no hay detalle que abrir.")
-        return None
+def _contenedor_detalle(driver):
+    """Si el detalle se abrió como ventana modal dentro de la página, esa modal; si no, la página.
+    Así no se clica un número de la tabla de productos que queda debajo."""
+    for modal in reversed(driver.find_elements(
+            By.CSS_SELECTOR, ".modal.in, .modal.show, .modal[style*='display: block'], [role='dialog']")):
+        try:
+            if modal.is_displayed() and REGEX_DETALLE.search(modal.text or ""):
+                return modal
+        except Exception:
+            continue
+    return driver
 
-    elemento, valor = objetivos[0]
-    handles_antes = driver.window_handles
-    log.info("[8/8] Clic en Total Activas = %d (de %d filas con activas)...", valor, len(objetivos))
-    driver.execute_script("arguments[0].scrollIntoView({block:'center'});", elemento)
+
+def _primer_numero(driver):
+    """El primer número clicable de la ventana de detalle (enlace, botón o celda), o None."""
+    xp = (".//tbody//tr//a | .//tbody//tr//button | .//tbody//tr//input"
+          " | .//tbody//tr//span | .//tbody//tr//td")
+    base = _contenedor_detalle(driver)
+    if base is driver:
+        xp = xp.replace(".//", "//")
+    for el in base.find_elements(By.XPATH, xp):
+        try:
+            texto = (el.text or el.get_attribute("value") or "").strip()
+            if re.fullmatch(r"\d[\d\s.\-]*", texto) and el.is_displayed():
+                return el, texto
+        except Exception:
+            continue                          # se repintó mientras lo leía
+    return None, ""
+
+
+def clic_primer_numero(driver, handle_siac, timeout=TIMEOUT_DATOS):
+    """En la ventana de detalle: clic en el primer número, que redirige a SIAC; espera ahí."""
+    log.info("[8/8] Detalle: esperando el primer número (hasta %s s)...", timeout)
+    fin = time.time() + timeout
+    el, texto = None, ""
+    while time.time() < fin and el is None:
+        el, texto = _primer_numero(driver)
+        if el is None:
+            time.sleep(1)
+    if el is None:
+        log.warning("[8/8] Detalle: no encontré ningún número que clicar.")
+        return False
+
+    log.info("[8/8] Detalle: clic en el primer número -> %s", texto)
+    driver.execute_script("arguments[0].scrollIntoView({block:'center'});", el)
     time.sleep(0.5)
     try:
-        elemento.click()
+        el.click()
     except Exception:
-        driver.execute_script("arguments[0].click();", elemento)
+        driver.execute_script("arguments[0].click();", el)
 
-    detalle = esperar_popup(driver, handles_antes)
+    driver.switch_to.window(handle_siac)
+    log.info("[8/8] De vuelta en SIAC; espero %s s...", ESPERA_TRAS_NUMERO)
+    time.sleep(ESPERA_TRAS_NUMERO)
+    _esperar_carga(driver)
+    log.info("[8/8] SIAC: %s", driver.current_url)
+    return True
+
+
+def abrir_detalle_activas(driver, handle_popup):
+    """Clic en el Total Activas de la 1ra fila; si no es >= 1, en el recuadro de su derecha
+    (Total No Activas). Si la fila tiene 0 y 0, prueba con la fila siguiente.
+    Las filas de productos fijos (Plan HFC, FTTH) se saltan: se usa la siguiente fila con líneas,
+    y solo se vuelve a ellas si no hay ninguna otra.
+    Devuelve el handle del popup de líneas que se abre, o None."""
+    driver.switch_to.window(handle_popup)
+    totales = esperar_primera_fila(driver)
+    if totales is None:
+        return None
+
+    def elegir(evitar_fijos):
+        for n, (producto, activas, no_activas) in enumerate(totales):
+            if evitar_fijos and REGEX_PRODUCTO_EVITAR.search(producto):
+                if activas or no_activas:
+                    log.info("[8/8] Fila %d: %r es un producto fijo (HFC/FTTH); paso a la siguiente.",
+                             n + 1, producto)
+                continue
+            if activas >= 1:
+                return n, "activas", "Total Activas", activas
+            if no_activas >= 1:
+                log.info("[8/8] Fila %d: Total Activas = %d; uso el de la derecha, Total No Activas = %d.",
+                         n + 1, activas, no_activas)
+                return n, "no_activas", "Total No Activas", no_activas
+            log.info("[8/8] Fila %d: 0 activas y 0 no activas; paso a la siguiente.", n + 1)
+        return None
+
+    eleccion = elegir(evitar_fijos=True)
+    if eleccion is None and any(REGEX_PRODUCTO_EVITAR.search(p) for p, _, _ in totales):
+        log.info("[8/8] Solo hay líneas en productos fijos (HFC/FTTH); uso esa fila igual.")
+        eleccion = elegir(evitar_fijos=False)
+    if eleccion is None:
+        log.info("[8/8] Ninguna fila tiene activas ni no activas; no hay detalle que abrir.")
+        return None
+    n, clave, columna, valor = eleccion
+
+    handles_antes = driver.window_handles
+    log.info("[8/8] Esperando el recuadro %s = %d de la fila %d (hasta %s s)...",
+             columna, valor, n + 1, TIMEOUT_BOTON_TOTAL)
+    detalle = clic_total_y_esperar_popup(driver, clave, handles_antes, n)
     if detalle is None:
-        log.warning("[8/8] El clic no abrió un segundo popup.")
+        log.warning("[8/8] Ninguna forma de clic en %s abrió el popup.", columna)
         try:
             driver.switch_to.window(handle_popup)
         except Exception:
@@ -862,21 +1129,17 @@ def abrir_detalle_activas(driver, handle_popup):
     return detalle
 
 
-def sumar_totales(filas):
-    """Suma activas y no activas; agrupa por cuenta para no contar dos veces el mismo total."""
-    if AGRUPAR_POR_CUENTA:
-        por_cuenta = {}
-        for clave, act, no in filas:
-            por_cuenta[clave] = (act, no)
-        pares = list(por_cuenta.values())
-    else:
-        pares = [(act, no) for _, act, no in filas]
-    return sum(a for a, _ in pares), sum(n for _, n in pares)
-
-
 def cerrar_popup(driver, handle_popup, handle_siac):
     """Clic en Cerrar; si no aparece el botón, cierra la ventana directamente."""
+    if handle_popup not in driver.window_handles:  # ya se cerró sola
+        try:
+            driver.switch_to.window(handle_siac)
+        except Exception:
+            pass
+        return
     try:
+        # el botón Cerrar se busca SOLO en el popup (en SIAC podría ser "Cerrar sesión")
+        driver.switch_to.window(handle_popup)
         xp = (_xpath_texto(("button", "a", "span"), "cerrar") +
               " | //input[contains(translate(@value,'CERRAR','cerrar'),'cerrar')]")
         botones = [e for e in driver.find_elements(By.XPATH, xp) if e.is_displayed()]
@@ -906,73 +1169,356 @@ def cerrar_popup(driver, handle_popup, handle_siac):
             driver.switch_to.window(vivas[-1][0])
 
 
-def guardar_fila_csv(ruc, activas, no_activas, ruta=ARCHIVO_CSV):
+# Lee el panel "Datos del Cliente": busca la etiqueta (texto exacto, sin tildes ni
+# mayúsculas) y devuelve el texto del elemento de al lado.
+_JS_DATOS_CLIENTE = r"""
+const norm = s => (s || '').replace(/\s+/g, ' ').trim().toLowerCase()
+                           .normalize('NFD').replace(/[̀-ͯ]/g, '');
+const els = document.querySelectorAll('td,th,label,dt,dd,div,span,strong,b,p');
+function valor(etiquetas) {
+  for (const et of etiquetas) {
+    for (const el of els) {
+      if (!el.offsetParent || norm(el.innerText) !== et) continue;
+      const sib = el.nextElementSibling || (el.parentElement && el.parentElement.nextElementSibling);
+      const v = sib ? sib.innerText.replace(/\s+/g, ' ').trim() : '';
+      if (v) return v;
+    }
+  }
+  return '';
+}
+return {
+  cliente:             valor(['cliente', 'razon social', 'nombres y apellidos']),
+  contacto:            valor(['contacto']),
+  representante_legal: valor(['representante legal', 'rep. legal']),
+  telefono:            valor(['tel. referencia 1', 'tel. referencia', 'telefono referencia', 'telefono']),
+  email:               valor(['email', 'e-mail', 'correo', 'correo electronico']),
+};
+"""
+
+# Datos del cliente que se guardan, en el orden de las columnas del CSV
+CAMPOS_CLIENTE = ["cliente", "contacto", "representante_legal", "telefono", "email"]
+
+
+def leer_datos_cliente(driver, timeout=TIMEOUT_DATOS):
+    """En la ficha del cliente de SIAC: un dict con CAMPOS_CLIENTE (vacíos si no están)."""
+    fin = time.time() + timeout
+    datos = {}
+    while time.time() < fin:
+        try:
+            datos = driver.execute_script(_JS_DATOS_CLIENTE) or {}
+        except Exception:
+            pass                              # la página aún se está pintando
+        if datos.get("cliente"):
+            break
+        time.sleep(1)
+    datos = {c: datos.get(c, "") for c in CAMPOS_CLIENTE}
+    datos["cliente"] = re.sub(r"\s*\.\.\.\s*$", "", datos["cliente"])   # quita el botón "..."
+    log.info("[8/8] %s", " | ".join(f"{c}: {datos[c]!r}" for c in CAMPOS_CLIENTE))
+    return datos
+
+
+# Estado de cada RUC en el CSV (columna "estado"); "detalle" dice el motivo concreto
+OK = "OK"                  # se leyó la ficha del cliente
+SIN_DATOS = "SIN_DATOS"    # SIAC no tiene datos: "No existen datos", sin opción RUC, 0 líneas...
+BLOQUEO = "BLOQUEO"        # alerta "No está autorizado"
+FALLO = "FALLO"            # problema del robot: no abrió el popup/detalle, tiempo agotado, excepción
+ESTADOS = [OK, SIN_DATOS, BLOQUEO, FALLO]
+
+# Columna "estado_ruc": la versión simple del estado
+VALIDO, VACIO, BLOQUEADO = "VALIDO", "VACIO", "BLOQUEADO"
+ESTADO_RUC = {OK: VALIDO, SIN_DATOS: VACIO, FALLO: VACIO, BLOQUEO: BLOQUEADO}
+
+COLUMNAS_CSV = ["ruc", "estado_ruc"] + CAMPOS_CLIENTE + ["estado", "detalle"]
+
+_sesion = {e: 0 for e in ESTADOS}         # RUCs guardados en ESTA ejecución, por estado
+
+
+def _leer_fila(cabecera, fila):
+    """(ruc, campos, estado, detalle) de una fila, en cualquier formato del CSV (lee por nombre
+    de columna). Si la fila es de un formato sin estado, lo deduce: OK si tiene cliente,
+    FALLO si dice ERROR, SIN_DATOS si está vacía."""
+    d = dict(zip(cabecera, fila))
+    campos = {c: d.get(c, "") for c in CAMPOS_CLIENTE}
+    estado, detalle = d.get("estado", ""), d.get("detalle", "")
+    if not estado:
+        if campos["cliente"] == "ERROR":
+            campos = {c: "" for c in CAMPOS_CLIENTE}
+            estado, detalle = FALLO, "ERROR (formato anterior)"
+        elif campos["cliente"]:
+            estado = OK
+        else:
+            estado, detalle = SIN_DATOS, "vacío, motivo no registrado (formato anterior)"
+    return d.get("ruc", "").strip(), campos, estado, detalle
+
+
+def _fila_csv(ruc, campos, estado, detalle):
+    return ([ruc, ESTADO_RUC.get(estado, VACIO)] + [campos.get(c, "") for c in CAMPOS_CLIENTE]
+            + [estado, detalle])
+
+
+def guardar_fila_csv(ruc, datos=None, estado=OK, detalle="", ruta=ARCHIVO_CSV):
+    """Agrega una fila al CSV: ruc + estado_ruc + CAMPOS_CLIENTE (de 'datos') + estado + detalle."""
     archivo = Path(ruta)
+    if archivo.exists():
+        with open(archivo, newline="", encoding="utf-8-sig") as f:
+            filas = list(csv.reader(f))
+        cabecera = filas[0] if filas else []
+        if cabecera != COLUMNAS_CSV and "ruc" in cabecera and set(CAMPOS_CLIENTE) <= set(cabecera):
+            # formato anterior: lo paso al nuevo sin perder el avance (ultimo_ruc_csv sigue funcionando)
+            with open(archivo, "w", newline="", encoding="utf-8-sig") as f:
+                w = csv.writer(f)
+                w.writerow(COLUMNAS_CSV)
+                for fila in filas[1:]:
+                    r, campos, est, det = _leer_fila(cabecera, fila)
+                    if r:
+                        w.writerow(_fila_csv(r, campos, est, det))
+            log.info("[8/8] Pasé el CSV existente al formato nuevo (%s).", ", ".join(COLUMNAS_CSV))
+        elif cabecera != COLUMNAS_CSV:        # CSV de otro formato: lo aparto, no lo mezclo
+            respaldo = archivo.with_name(f"{archivo.stem}_anterior_{time.strftime('%Y%m%d_%H%M%S')}.csv")
+            archivo.rename(respaldo)
+            log.info("[8/8] El CSV tenía otras columnas; lo moví a %s", respaldo.name)
     nuevo = not archivo.exists()
     with open(archivo, "a", newline="", encoding="utf-8-sig") as f:
         w = csv.writer(f)
         if nuevo:
-            w.writerow(["ruc", "nro total activas", "nro total no activas"])
-        w.writerow([ruc, activas, no_activas])
+            w.writerow(COLUMNAS_CSV)
+        w.writerow(_fila_csv(ruc, datos or {}, estado, detalle))
+    _sesion[estado] = _sesion.get(estado, 0) + 1
+    _pantalla.actualizar(contadores={"OK": _sesion[OK], "Sin datos": _sesion[SIN_DATOS],
+                                     "Bloqueo": _sesion[BLOQUEO], "Fallo": _sesion[FALLO]})
 
 
-def buscar_lote(driver, valores=None):
-    """Busca en SIAC cada valor del Excel, uno tras otro."""
+def metricas_csv(ruta=ARCHIVO_CSV, max_listado=20):
+    """Resumen del CSV: cuántos salieron válidos, vacíos (por falta de datos o fallo del robot)
+    y bloqueados. Si un RUC se repite, cuenta su última fila."""
+    archivo = Path(ruta)
+    if not archivo.exists():
+        log.info("[métricas] No existe %s todavía.", archivo.resolve())
+        return {}
+    with open(archivo, newline="", encoding="utf-8-sig") as f:
+        filas = list(csv.reader(f))
+    if not filas:
+        return {}
+    cabecera, filas = filas[0], filas[1:]
+
+    ultimas = {}                              # ruc -> (campos, estado, detalle)
+    for fila in filas:
+        ruc, campos, est, det = _leer_fila(cabecera, fila)
+        if ruc:
+            ultimas[ruc] = (campos, est, det)
+
+    total = len(ultimas)
+    por_estado = {e: [] for e in ESTADOS}
+    for ruc, (_, est, det) in ultimas.items():
+        por_estado.setdefault(est, []).append((ruc, det))
+    n = {e: len(v) for e, v in por_estado.items()}
+    pct = lambda k: f"{100 * k / total:5.1f}%" if total else "  -  "
+    vacios = sum(v for e, v in n.items() if ESTADO_RUC.get(e, VACIO) == VACIO)
+
+    log.info("[métricas] ===== Resumen de %s =====", archivo.name)
+    log.info("[métricas] RUCs procesados: %d (filas en el CSV: %d)", total, len(filas))
+    log.info("[métricas]   %-9s ............ %5d  %s", VALIDO, n[OK], pct(n[OK]))
+    log.info("[métricas]   %-9s ............ %5d  %s", VACIO, vacios, pct(vacios))
+    log.info("[métricas]     - falta de datos .... %5d  %s", n[SIN_DATOS], pct(n[SIN_DATOS]))
+    log.info("[métricas]     - fallo del robot ... %5d  %s", n[FALLO], pct(n[FALLO]))
+    for e in (e for e in n if e not in ESTADOS and n[e]):
+        log.info("[métricas]     - %s ... %5d  %s", e, n[e], pct(n[e]))
+    log.info("[métricas]   %-9s ............ %5d  %s", BLOQUEADO, n[BLOQUEO], pct(n[BLOQUEO]))
+
+    # de los válidos, cuántos vinieron con campos en blanco
+    if por_estado[OK]:
+        incompletos = {c: sum(1 for ruc, _ in por_estado[OK] if not ultimas[ruc][0].get(c))
+                       for c in CAMPOS_CLIENTE if c != "cliente"}
+        log.info("[métricas]   Válidos sin: %s",
+                 ", ".join(f"{c} {k}" for c, k in incompletos.items()))
+
+    # el motivo concreto dentro de cada grupo, y qué RUCs son
+    for est, titulo in ((SIN_DATOS, "Vacíos por falta de datos"), (FALLO, "Vacíos por fallo del robot"),
+                        (BLOQUEO, "Bloqueados")):
+        lista = por_estado[est]
+        if not lista:
+            continue
+        motivos = {}
+        for _, det in lista:
+            motivos[det or "(sin detalle)"] = motivos.get(det or "(sin detalle)", 0) + 1
+        log.info("[métricas] %s (%d):", titulo, len(lista))
+        for det, k in sorted(motivos.items(), key=lambda x: -x[1]):
+            log.info("[métricas]     %4d  %s", k, det[:100])
+        rucs = [ruc for ruc, _ in lista]
+        resto = f" ... y {len(rucs) - max_listado} más" if len(rucs) > max_listado else ""
+        log.info("[métricas]   RUCs: %s%s", ", ".join(rucs[:max_listado]), resto)
+    if total - n[OK]:
+        log.info("[métricas] (filtra la columna 'estado_ruc' o 'estado' del CSV para ver todos los RUCs)")
+
+    return {e: [ruc for ruc, _ in v] for e, v in por_estado.items()}
+
+
+def ultimo_ruc_csv(ruta=ARCHIVO_CSV):
+    """El RUC de la última fila del CSV (donde se quedó la ejecución anterior), o None."""
+    archivo = Path(ruta)
+    if not archivo.exists():
+        return None
+    ultimo = None
+    with open(archivo, newline="", encoding="utf-8-sig") as f:
+        filas = csv.reader(f)
+        next(filas, None)                     # cabecera
+        for fila in filas:
+            if fila and fila[0].strip():
+                ultimo = fila[0].strip()
+    return ultimo
+
+
+_caidas_por_ruc = {}                          # ruc -> veces que se cerró el navegador con él
+
+
+def _caida_con_ruc(ruc, error):
+    """El navegador se cerró buscando 'ruc'. Si ya pasó MAX_CAIDAS_POR_RUC veces, lo guardo como
+    FALLO para no quedar atascado en él. Siempre lanza NavegadorCerrado."""
+    _caidas_por_ruc[ruc] = _caidas_por_ruc.get(ruc, 0) + 1
+    veces = _caidas_por_ruc[ruc]
+    if veces >= MAX_CAIDAS_POR_RUC:
+        log.warning("[8/8] %s: el navegador se cerró %d veces con este RUC; lo guardo como %s.",
+                    ruc, veces, FALLO)
+        guardar_fila_csv(ruc, None, FALLO, f"el navegador se cerró {veces} veces con este RUC")
+    raise NavegadorCerrado(f"se cerró el navegador buscando {ruc} ({type(error).__name__}: {error})"[:300])
+
+
+def buscar_lote(driver, handle_portal, handle_siac, valores=None):
+    """Busca en SIAC cada valor del Excel, uno tras otro.
+
+    Retoma donde se quedó: si el CSV ya tiene filas, empieza en el RUC que sigue al último guardado.
+    Tras guardar cada valor en el CSV cierra todas las ventanas (incluida la de SIAC Único),
+    vuelve al portal y hace clic otra vez en SIAC Único para el siguiente valor."""
     valores = leer_valores() if valores is None else valores
     if not valores:
         log.warning("[8/8] El Excel no tiene valores que buscar.")
         return
 
-    url_siac = driver.current_url
-    handle_siac = driver.current_window_handle
     total = len(valores)
-    log.info("[8/8] Lote de %d búsquedas. Resultados -> %s", total, Path(ARCHIVO_CSV).resolve())
+    inicio = 0
+    ultimo = ultimo_ruc_csv()
+    if ultimo in valores:
+        inicio = valores.index(ultimo) + 1
+        log.info("[8/8] El CSV terminó en %s (%d/%d); retomo desde el siguiente.", ultimo, inicio, total)
+    elif ultimo:
+        log.warning("[8/8] El último RUC del CSV (%s) no está en el Excel; empiezo desde el primero.", ultimo)
+    if inicio >= total:
+        log.info("[8/8] Todos los valores del Excel ya están en el CSV; no hay nada que buscar.")
+        metricas_csv()
+        return
 
-    for i, valor in enumerate(valores, 1):
+    log.info("[8/8] Lote de %d búsquedas (quedan %d). Resultados -> %s",
+             total, total - inicio, Path(ARCHIVO_CSV).resolve())
+    _pantalla.actualizar(fase="Procesando RUCs", hechos=inicio, total=total)
+
+    for i, valor in enumerate(valores[inicio:], inicio + 1):
         log.info("[8/8] (%d/%d) --- %s ---", i, total, valor)
+        _pantalla.actualizar(detalle=f"RUC {valor}  ({formato_miles(i)} de {formato_miles(total)})",
+                             hechos=i - 1)
         try:
             handles_antes = driver.window_handles
             buscar_en_siac(driver, valor)
 
+            datos = {}
+            estado, detalle = FALLO, ""
             popup = esperar_popup(driver, handles_antes)
             if popup is None:
                 log.warning("[8/8] (%d/%d) %s: no apareció el popup en %s s.", i, total, valor, TIMEOUT_POPUP)
-                guardar_fila_csv(valor, "", "")
+                detalle = f"no apareció el popup en {TIMEOUT_POPUP} s"
             else:
                 driver.switch_to.window(popup)
-                filas = extraer_totales(driver)
-                if filas:
-                    activas, no_activas = sumar_totales(filas)
-                    log.info("[8/8] (%d/%d) %s -> activas=%d, no activas=%d (%d filas)",
-                             i, total, valor, activas, no_activas, len(filas))
-                    guardar_fila_csv(valor, activas, no_activas)
-                    if CLIC_EN_TOTAL_ACTIVAS:
-                        detalle = abrir_detalle_activas(driver, popup)
-                        if detalle:
-                            cerrar_popup(driver, detalle, popup)   # cierro el detalle, vuelvo al 1er popup
+                _esperar_carga(driver)
+                contenido, mensaje, h_alerta = esperar_contenido_popup(driver, popup,
+                                                                       (handle_siac, handle_portal))
+                if contenido == "clientes":
+                    # varios clientes con ese número: elijo el de RUC y sigo con sus productos
+                    elegido = elegir_cliente_ruc(driver, popup)
+                    if elegido is None:
+                        contenido = "sin_ruc"
+                    else:
+                        popup = elegido
+                        _esperar_carga(driver)
+                        contenido, mensaje, h_alerta = esperar_contenido_popup(driver, popup,
+                                                                               (handle_siac, handle_portal))
+                if contenido == "datos":
+                    driver.switch_to.window(popup)
+                    filas = extraer_totales(driver)
                 else:
+                    filas = []
+
+                if contenido in ("alerta", "nativa"):
+                    log.warning("[8/8] (%d/%d) %s: alerta -> %r. Acepto y guardo vacío.",
+                                i, total, valor, mensaje)
+                    if h_alerta:
+                        aceptar_alerta(driver, h_alerta)
+                    # cierro cualquier otra ventana que haya quedado (ej. Consulta de Productos vacía)
+                    for h in list(driver.window_handles):
+                        if h not in (handle_siac, handle_portal):
+                            cerrar_popup(driver, h, handle_siac)
+                    driver.switch_to.window(handle_siac)      # la alerta ya cerró: vuelvo a SIAC
+                    _esperar_carga(driver)
+                    estado, detalle = BLOQUEO, mensaje or "alerta"
+                elif contenido == "sin_ruc":
+                    log.info("[8/8] (%d/%d) %s: Consulta de Clientes sin opción %r. Guardo vacío.",
+                             i, total, valor, TIPO_DOC_CLIENTE)
+                    estado, detalle = SIN_DATOS, f"Consulta de Clientes sin opción {TIPO_DOC_CLIENTE}"
+                elif contenido == "vacio":
+                    log.info("[8/8] (%d/%d) %s: popup sin productos. Cierro, guardo vacío y paso al siguiente.",
+                             i, total, valor)
+                    estado, detalle = SIN_DATOS, "popup sin productos"
+                elif contenido is None:
+                    log.info("[8/8] (%d/%d) %s: el popup no mostró datos ni alerta a tiempo.", i, total, valor)
+                    detalle = f"el popup no cargó en {TIMEOUT_DATOS} s"
+                elif not filas:
                     log.info("[8/8] (%d/%d) %s: el popup vino vacío.", i, total, valor)
-                    guardar_fila_csv(valor, "", "")
+                    estado, detalle = SIN_DATOS, "popup sin filas de servicios"
+                elif all(act == 0 and no == 0 for _, act, no in filas):
+                    log.info("[8/8] (%d/%d) %s: todas las filas tienen 0 activas y 0 no activas.",
+                             i, total, valor)
+                    estado, detalle = SIN_DATOS, "0 líneas activas y 0 no activas"
+                elif CLIC_EN_TOTAL_ACTIVAS:
+                    h_detalle = abrir_detalle_activas(driver, popup)
+                    if h_detalle is None:
+                        detalle = "no se abrió el detalle de líneas"
+                    elif not clic_primer_numero(driver, handle_siac):   # redirige a SIAC
+                        detalle = "el detalle no tenía número que clicar"
+                    else:
+                        datos = leer_datos_cliente(driver)
+                        cerrar_popup(driver, h_detalle, handle_siac)   # cierro el detalle si sigue abierto
+                        if datos.get("cliente"):
+                            estado, detalle = OK, ""
+                        else:
+                            detalle = "la ficha del cliente no mostró el nombre"
+                else:
+                    detalle = "CLIC_EN_TOTAL_ACTIVAS desactivado: no se lee la ficha"
                 cerrar_popup(driver, popup, handle_siac)
 
+            if estado != OK and not _driver_vivo(driver):
+                # el "no encontré nada" fue porque se cerró el navegador: no lo guardo como vacío
+                raise NavegadorCerrado("el navegador se cerró durante la búsqueda")
+            guardar_fila_csv(valor, datos, estado, detalle)
+            log.info("[8/8] (%d/%d) %s guardado en el CSV: %s%s", i, total, valor, estado,
+                     f" ({detalle})" if detalle else "")
         except Exception as e:
-            log.warning("[8/8] (%d/%d) %s falló: %s. Recargo SIAC y sigo.", i, total, valor, e)
-            guardar_fila_csv(valor, "ERROR", "ERROR")
+            if not _driver_vivo(driver):
+                _caida_con_ruc(valor, e)      # lanza NavegadorCerrado: se reabre y se reintenta este RUC
+            log.warning("[8/8] (%d/%d) %s falló: %s. Lo guardo como %s y sigo.", i, total, valor, e, FALLO)
+            guardar_fila_csv(valor, None, FALLO, f"excepción: {type(e).__name__}: {e}"[:200])
+        _pantalla.actualizar(hechos=i)
+
+        if i < total:
+            # cierro todos los popups y SIAC Único, y lo abro de nuevo desde el portal
+            log.info("[8/8] Preparando el siguiente RUC: cierro todo y reabro %r...", TEXTO_OPCION)
             try:
-                for h in driver.window_handles:      # cierro popups que hayan quedado sueltos
-                    if h != handle_siac:
-                        driver.switch_to.window(h)
-                        driver.close()
-                driver.switch_to.window(handle_siac)
-                driver.get(url_siac)
-                _esperar_carga(driver)
-                seleccionar_tipo_busqueda(driver)
+                volver_al_portal(driver, handle_portal)
+                time.sleep(PAUSA_ENTRE_BUSQUEDAS)
+                handle_siac = abrir_siac(driver)
             except Exception as e2:
-                log.error("[8/8] No pude recuperar la sesión: %s. Corto el lote.", e2)
-                break
-        time.sleep(PAUSA_ENTRE_BUSQUEDAS)
+                # el RUC ya quedó guardado: al reabrir el navegador se sigue con el siguiente
+                raise NavegadorCerrado(f"no pude reabrir SIAC: {e2}") from e2
 
     log.info("[8/8] Lote terminado (%d valores). CSV: %s", total, Path(ARCHIVO_CSV).resolve())
+    metricas_csv()
 
 
 def _ventanas_vivas(driver):
@@ -1033,18 +1579,59 @@ def _esperar_carga(driver, timeout=TIMEOUT_WEB):
 
 
 def clic_opcion_portal(driver, texto=TEXTO_OPCION):
-    """Busca la opción (enlace, botón o texto) dentro del portal y le hace clic."""
+    """Desde el portal abre SIAC Único y lanza la búsqueda (un valor o el lote del Excel)."""
+    handle_portal = driver.current_window_handle
+    _pantalla.actualizar(fase="Abriendo SIAC Único", detalle=texto)
+    handle_siac = abrir_siac(driver, texto)
+    if VALOR_BUSQUEDA:
+        buscar_en_siac(driver, VALOR_BUSQUEDA)     # override: un solo valor
+    else:
+        buscar_lote(driver, handle_portal, handle_siac)   # itera el Excel
+
+
+def volver_al_portal(driver, handle_portal):
+    """Cierra TODAS las ventanas (popups, detalle y la de SIAC Único) menos la del portal."""
+    _alerta_nativa(driver)
+    cerradas = 0
+    for h in list(driver.window_handles):
+        if h == handle_portal:
+            continue
+        try:
+            driver.switch_to.window(h)
+            _alerta_nativa(driver)
+            driver.close()
+            cerradas += 1
+        except Exception:
+            continue                          # ya se había cerrado
+    if handle_portal not in driver.window_handles:
+        raise RuntimeError("Se cerró la ventana del portal.")
+    driver.switch_to.window(handle_portal)
+    driver.switch_to.default_content()
+    if REGEX_VENTANA_SIAC.search(driver.current_url or ""):
+        # SIAC se abrió en la misma pestaña del portal: vuelvo a cargar el portal
+        driver.get(URL_SELENIUM)
+        esperar_credenciales_usuario(driver)
+        _esperar_carga(driver)
+    log.info("[7/8] Cerré %d ventana(s); de vuelta en el portal.", cerradas)
+
+
+def abrir_siac(driver, texto=TEXTO_OPCION):
+    """Busca la opción (enlace, botón o texto) dentro del portal y le hace clic.
+    Espera la ventana de SIAC, deja el desplegable listo y devuelve su handle."""
     # Normaliza a minúsculas y sin tildes para comparar (el portal escribe "Unico" y "Único")
     minus = "ABCDEFGHIJKLMNOPQRSTUVWXYZÁÉÍÓÚÜÑ", "abcdefghijklmnopqrstuvwxyzaeiouun"
     objetivo = texto.lower().translate(str.maketrans("áéíóúüñ", "aeiouun"))
     tr = f"translate(normalize-space(.),'{minus[0]}','{minus[1]}')"
     tr_attr = lambda a: f"translate(normalize-space(@{a}),'{minus[0]}','{minus[1]}')"
+    # Solo el elemento más interno con el texto: un <td>/<li> contenedor del menú también
+    # "contiene" el texto, y al clicar su centro caía en otro enlace (ej. SIVCO).
+    hoja = f"contains({tr},'{objetivo}') and not(.//*[contains({tr},'{objetivo}')])"
     xpath = (
-        f"//a[contains({tr},'{objetivo}')]"
-        f" | //button[contains({tr},'{objetivo}')]"
-        f" | //span[contains({tr},'{objetivo}')]"
-        f" | //td[contains({tr},'{objetivo}')]"
-        f" | //li[contains({tr},'{objetivo}')]"
+        f"//a[{hoja}]"
+        f" | //button[{hoja}]"
+        f" | //span[{hoja}]"
+        f" | //td[{hoja}]"
+        f" | //li[{hoja}]"
         f" | //*[contains({tr_attr('title')},'{objetivo}') or contains({tr_attr('alt')},'{objetivo}')]"
     )
     el = _buscar_en_frames(driver, xpath)
@@ -1057,7 +1644,8 @@ def clic_opcion_portal(driver, texto=TEXTO_OPCION):
             f"Enlaces visibles: {', '.join(enlaces) or 'ninguno (¿el portal cargó?)'}"
         )
 
-    log.info("[7/8] Portal: clic en %r", el.text.strip() or texto)
+    log.info("[7/8] Portal: clic en <%s> %r (href=%s)", el.tag_name,
+             el.text.strip() or texto, el.get_attribute("href"))
     pestanas_antes = driver.window_handles
     driver.execute_script("arguments[0].scrollIntoView({block:'center'});", el)
     time.sleep(0.3)
@@ -1068,24 +1656,27 @@ def clic_opcion_portal(driver, texto=TEXTO_OPCION):
 
     ir_a_ventana_siac(driver, pestanas_antes)
 
-    # SIAC pide autenticación otra vez (es otra aplicación tras el portal)
+    # SIAC pide autenticación solo la 1ra vez (es otra aplicación tras el portal)
+    global _siac_autenticado
     time.sleep(2)
-    esperar_credenciales_usuario(driver)
+    if not _siac_autenticado:
+        esperar_credenciales_usuario(driver)
+    else:
+        log.info("[7/8] SIAC: ya autenticado en este navegador; no tecleo credenciales.")
 
     if not _esperar_carga(driver):
         # El popup intermedio se cerró al redirigir: busco la ventana definitiva
         log.warning("[7/8] La ventana se cerró mientras cargaba; busco la de SIAC otra vez.")
         ir_a_ventana_siac(driver, pestanas_antes)
-        esperar_credenciales_usuario(driver)
+        if not _siac_autenticado:
+            esperar_credenciales_usuario(driver)
         _esperar_carga(driver)
+    _siac_autenticado = True
     log.info("[7/8] SIAC listo: %s", driver.current_url)
 
     time.sleep(2)                       # que SIAC termine de pintar la barra de búsqueda
     seleccionar_tipo_busqueda(driver)
-    if VALOR_BUSQUEDA:
-        buscar_en_siac(driver, VALOR_BUSQUEDA)     # override: un solo valor
-    else:
-        buscar_lote(driver)                        # itera el Excel
+    return driver.current_window_handle
 
 
 def _credenciales_portal():
@@ -1256,7 +1847,9 @@ def flujo_portal(url=URL_SELENIUM, opcion=TEXTO_OPCION):
         from toques_y_selenium import flujo_portal
         driver = flujo_portal()
     """
+    _pantalla.actualizar(fase="Abriendo el navegador", detalle=NAVEGADOR.capitalize())
     driver = abrir_selenium(url, navegar=False)
+    _pantalla.actualizar(fase="Iniciando sesión en el portal", detalle=url)
     driver.get(url)                        # con pageLoadStrategy 'none' vuelve enseguida
     esperar_credenciales_usuario(driver)
     _esperar_carga(driver)
@@ -1265,21 +1858,111 @@ def flujo_portal(url=URL_SELENIUM, opcion=TEXTO_OPCION):
     return driver
 
 
+def _descartar_navegador():
+    """Cierra lo que quede del navegador caído (libera el perfil para abrir otro)."""
+    global _driver_activo
+    if _driver_activo is not None:
+        try:
+            _driver_activo.quit()
+        except Exception:
+            pass                              # ya estaba muerto
+    _driver_activo = None
+    time.sleep(3)                             # que Chrome suelte el perfil (--user-data-dir)
+
+
+def flujo_con_reinicios(url=URL_SELENIUM, opcion=TEXTO_OPCION):
+    """flujo_portal(), pero si el navegador se cierra a mitad del proceso lo abre de nuevo desde
+    cero (portal -> credenciales -> SIAC) y el lote retoma desde el último RUC del CSV.
+    Se rinde tras MAX_REINICIOS_SIN_AVANCE reinicios seguidos sin guardar ningún RUC nuevo."""
+    sin_avance = 0
+    while True:
+        avance_antes = ultimo_ruc_csv()
+        try:
+            return flujo_portal(url, opcion)
+        except Exception as e:
+            if not isinstance(e, NavegadorCerrado) and _driver_vivo(_driver_activo):
+                raise                         # error con el navegador abierto: no lo tapo
+            sin_avance = 0 if ultimo_ruc_csv() != avance_antes else sin_avance + 1
+            if sin_avance >= MAX_REINICIOS_SIN_AVANCE:
+                log.error("[reinicio] %d reinicios seguidos sin avanzar; me rindo.", sin_avance)
+                raise
+            log.warning("[reinicio] %s", e if isinstance(e, NavegadorCerrado)
+                        else f"El navegador se cerró ({type(e).__name__}: {e})"[:300])
+            log.warning("[reinicio] Abro el navegador de nuevo y retomo desde el CSV "
+                        "(reinicios seguidos sin avance: %d/%d)...", sin_avance, MAX_REINICIOS_SIN_AVANCE)
+            _pantalla.actualizar(fase="Reiniciando el navegador",
+                                 detalle=f"reinicios seguidos sin avance: {sin_avance}/{MAX_REINICIOS_SIN_AVANCE}")
+            _descartar_navegador()
+
+
+# --------------------------- cierre ---------------------------
+def _rucs_en_csv(ruta=ARCHIVO_CSV):
+    """Cuántos RUCs distintos tiene el CSV (lo acumulado de todas las ejecuciones)."""
+    archivo = Path(ruta)
+    if not archivo.exists():
+        return 0
+    with open(archivo, newline="", encoding="utf-8-sig") as f:
+        filas = csv.reader(f)
+        next(filas, None)                     # cabecera
+        return len({fila[0].strip() for fila in filas if fila and fila[0].strip()})
+
+
+def mostrar_resumen_caida(error, inicio):
+    """Ventana emergente cuando el programa se cae: cuántos RUCs se extrajeron y el tiempo de trabajo."""
+    extraidos = sum(_sesion.values())
+    tiempo = formato_tiempo(time.time() - inicio)
+    try:
+        total_csv, ultimo = formato_miles(_rucs_en_csv()), ultimo_ruc_csv() or "-"
+    except Exception:
+        total_csv, ultimo = "?", "?"          # el CSV pudo ser la causa de la caída
+    filas = [
+        ("Con datos del cliente (VALIDO)", formato_miles(_sesion[OK])),
+        ("Sin datos (VACIO)", formato_miles(_sesion[SIN_DATOS])),
+        ("Bloqueados", formato_miles(_sesion[BLOQUEO])),
+        ("Fallos del robot", formato_miles(_sesion[FALLO])),
+        ("Total acumulado en el CSV", total_csv),
+        ("Último RUC guardado", ultimo),
+        ("Inicio del trabajo", time.strftime("%d/%m/%Y %H:%M:%S", time.localtime(inicio))),
+    ]
+    log.error("[fin] Caída: %d RUCs extraídos en esta ejecución, tiempo de trabajo %s.", extraidos, tiempo)
+    _pantalla.mostrar_resumen(
+        "El programa se detuvo",
+        [(formato_miles(extraidos), "RUCs extraídos"), (tiempo, "Tiempo de trabajo")],
+        filas,
+        f"Motivo: {type(error).__name__}: {error}"[:300],
+    )
+
+
+def cerrar_todo(driver):
+    """Cierra el navegador. La VPN no se toca: la maneja una persona a mano."""
+    if driver is not None and not MANTENER_ABIERTO:
+        try:
+            driver.quit()
+            log.info("[fin] Navegador cerrado.")
+        except Exception as e:
+            log.warning("[fin] No pude cerrar el navegador: %s", e)
+
+
 # ---------------------------- main ----------------------------
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("--listar", action="store_true", help="Solo listar las apps de iconos ocultos (sin Selenium)")
-    ap.add_argument("--solo-selenium", action="store_true", help="Saltar la bandeja y abrir solo Selenium")
-    ap.add_argument("--capturar-ivanti", action="store_true",
-                    help="Mostrar coordenadas del mouse relativas a la ventana de Ivanti")
+    ap.add_argument("--solo-selenium", action="store_true", help=argparse.SUPPRESS)  # ya es el comportamiento por defecto
     ap.add_argument("--guardar-password", action="store_true",
-                    help="Guardar la contraseña de la VPN en el Administrador de credenciales de Windows")
+                    help="Guardar la contraseña en el Administrador de credenciales de Windows")
     ap.add_argument("--guardar-password-portal", action="store_true",
                     help="Guardar la contraseña del portal de distribuidores")
     ap.add_argument("--verificar-password", action="store_true",
                     help="Ver qué contraseña hay guardada y probarla contra el portal")
+    ap.add_argument("--metricas", action="store_true",
+                    help="Solo mostrar el resumen del CSV (válidos / vacíos / bloqueados)")
     args = ap.parse_args()
 
+    if args.metricas:
+        metricas_csv(max_listado=10**6)       # aquí sí lista todos los RUCs
+        sys.exit(0)
+
+    codigo_salida = 0
+    caida, inicio = None, None
     try:
         if args.verificar_password:
             verificar_password()
@@ -1293,28 +1976,26 @@ if __name__ == "__main__":
             guardar_password_portal()
             sys.exit(0)
 
-        if args.capturar_ivanti:
-            capturar_coords_ivanti()
-            sys.exit(0)
+        # la VPN la conecta una persona a mano antes de ejecutar el script
+        inicio = time.time()
+        if PANTALLA_CARGA:
+            _pantalla.iniciar(inicio)
+            log.addHandler(HandlerPantalla(_pantalla))
+        flujo_con_reinicios()
+        log.info("[fin] Proceso terminado; cerrando todo...")
 
-        if args.listar:
-            listar_iconos_ocultos()
-            sys.exit(0)
-
-        if not args.solo_selenium:
-            clic_icono_oculto()
-            clic_conectar_ivanti()
-            log.info("Esperando %s s antes de abrir Selenium...", ESPERA_ANTES_SELENIUM)
-            time.sleep(ESPERA_ANTES_SELENIUM)
-
-        driver = flujo_portal()
-
-        # ---- Aquí sigue tu lógica dentro de SIAC ----
-
-        if not MANTENER_ABIERTO:
-            input("Presiona Enter para cerrar el navegador...")
-            driver.quit()
-
+    except KeyboardInterrupt:
+        log.warning("[fin] Interrumpido por el usuario; cerrando todo...")
+        codigo_salida = 1
     except Exception as e:
         log.exception("Error: %s", e)
-        sys.exit(1)
+        codigo_salida = 1
+        caida = e
+    finally:
+        cerrar_todo(_driver_activo)
+    if caida is not None and inicio is not None:   # se cayó durante el trabajo (no en --verificar...)
+        mostrar_resumen_caida(caida, inicio)
+    elif codigo_salida == 0 and inicio is not None:
+        _pantalla.terminar()      # queda abierta con el resultado hasta que se cierre con la X
+    _pantalla.cerrar()
+    sys.exit(codigo_salida)
