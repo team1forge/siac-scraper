@@ -4,14 +4,19 @@ __pycache__/
 .venv/
 venv/
 env/
+*.egg-info/
+.pytest_cache/
 
 # Perfiles de navegador de Selenium (cookies y sesiones)
 perfil_*/
 
+# Drivers de navegador descargados a mano (Selenium Manager los baja solo)
+chromedriver*
+msedgedriver*
+
 # Datos de clientes: entradas y resultados de los scrapers (RUC, nombres, teléfonos, correos)
 *.csv
-*.xlsx
-*.xls
+*.xls*
 
 # Logs y temporales
 *.log
@@ -20,6 +25,7 @@ perfil_*/
 
 # Credenciales locales (las contraseñas van en el Administrador de credenciales de Windows)
 .env
+.env.*
 *.key
 
 # Editor y sistema
@@ -27,3 +33,5 @@ perfil_*/
 .idea/
 Thumbs.db
 desktop.ini
+.DS_Store
+._*

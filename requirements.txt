@@ -1,8 +1,9 @@
-# Dependencias de toques_y_selenium.py (solo Windows)
+# Dependencias de siac-scraper (solo Windows, Python 3.9+)
 # Instalar con: pip install -r requirements.txt
+# Tkinter (pantalla de carga) viene con el instalador de python.org: no se instala con pip.
 
-pywinauto>=0.6.8,<0.7    # automatización de la bandeja de Windows (instala comtypes y pywin32)
-selenium>=4.11,<5        # incluye Selenium Manager: descarga el driver de Edge/Chrome automáticamente
+pywinauto>=0.6.8,<0.7    # teclea las credenciales en la ventana de Windows (instala comtypes y pywin32)
+selenium>=4.11,<5        # incluye Selenium Manager: descarga el driver de Chrome/Edge automáticamente
 keyring>=24,<26          # guarda la contraseña en el Administrador de credenciales de Windows
 openpyxl>=3.1,<4         # lee el Excel con los RUCs (80k.xlsx)
 
