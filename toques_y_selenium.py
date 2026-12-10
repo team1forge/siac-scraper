@@ -49,7 +49,7 @@ TEXTO_OPCION = "SIAC Unico"   # opción a buscar y clicar dentro del portal
 TIPO_BUSQUEDA = "Documento Identidad"   # opción del desplegable de búsqueda en SIAC Único
 VALOR_BUSQUEDA = ""           # un solo valor. Vacío = itera el Excel de abajo
 # Excel con los valores a buscar (en la misma carpeta que este script)
-ARCHIVO_VALORES = "80k.xlsx"
+ARCHIVO_VALORES = "FPP_SOLO_RUC_2026-11-20.xlsx"
 COLUMNA_VALORES = None        # None = autodetecta (RUC/documento/DNI); o el nombre o índice de la columna
 HOJA_VALORES = 0              # índice o nombre de la hoja
 PAUSA_ENTRE_BUSQUEDAS = 1.5     # segundos entre una búsqueda y la siguiente
