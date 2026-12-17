@@ -17,9 +17,11 @@ import argparse
 import base64
 import csv
 import logging
+import os
 import re
 import sys
 import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import unquote
 
@@ -1228,7 +1230,15 @@ ESTADOS = [OK, SIN_DATOS, BLOQUEO, FALLO]
 VALIDO, VACIO, BLOQUEADO = "VALIDO", "VACIO", "BLOQUEADO"
 ESTADO_RUC = {OK: VALIDO, SIN_DATOS: VACIO, FALLO: VACIO, BLOQUEO: BLOQUEADO}
 
-COLUMNAS_CSV = ["ruc", "estado_ruc"] + CAMPOS_CLIENTE + ["estado", "detalle"]
+COLUMNAS_CSV = ["ruc", "estado_ruc"] + CAMPOS_CLIENTE + ["estado", "detalle", "fecha_consulta", "maquina"]
+# Trazabilidad: cuándo y en qué máquina se consultó cada RUC (hora de Lima, -05:00)
+LIMA = timezone(timedelta(hours=-5))
+MAQUINA = os.environ.get("COMPUTERNAME") or os.environ.get("HOSTNAME") or ""
+SIN_FECHA = "sin hora exacta (consultado antes del 17 dic)"
+
+
+def ahora_lima():
+    return datetime.now(LIMA).strftime("%Y-%m-%dT%H:%M:%S-05:00")
 
 _sesion = {e: 0 for e in ESTADOS}         # RUCs guardados en ESTA ejecución, por estado
 
@@ -1251,13 +1261,14 @@ def _leer_fila(cabecera, fila):
     return d.get("ruc", "").strip(), campos, estado, detalle
 
 
-def _fila_csv(ruc, campos, estado, detalle):
+def _fila_csv(ruc, campos, estado, detalle, fecha=None, maquina=None):
     return ([ruc, ESTADO_RUC.get(estado, VACIO)] + [campos.get(c, "") for c in CAMPOS_CLIENTE]
-            + [estado, detalle])
+            + [estado, detalle, fecha or ahora_lima(), MAQUINA if maquina is None else maquina])
 
 
 def guardar_fila_csv(ruc, datos=None, estado=OK, detalle="", ruta=ARCHIVO_CSV):
-    """Agrega una fila al CSV: ruc + estado_ruc + CAMPOS_CLIENTE (de 'datos') + estado + detalle."""
+    """Agrega una fila al CSV: ruc + estado_ruc + CAMPOS_CLIENTE (de 'datos') + estado + detalle
+    + fecha_consulta (hora de Lima) + maquina."""
     archivo = Path(ruta)
     if archivo.exists():
         with open(archivo, newline="", encoding="utf-8-sig") as f:
@@ -1270,8 +1281,10 @@ def guardar_fila_csv(ruc, datos=None, estado=OK, detalle="", ruta=ARCHIVO_CSV):
                 w.writerow(COLUMNAS_CSV)
                 for fila in filas[1:]:
                     r, campos, est, det = _leer_fila(cabecera, fila)
-                    if r:
-                        w.writerow(_fila_csv(r, campos, est, det))
+                    d = dict(zip(cabecera, fila))
+                    if r:     # las filas viejas no guardaban la hora: se rotulan, no se inventa una
+                        w.writerow(_fila_csv(r, campos, est, det, d.get("fecha_consulta") or SIN_FECHA,
+                                             d.get("maquina", "")))
             log.info("[8/8] Pasé el CSV existente al formato nuevo (%s).", ", ".join(COLUMNAS_CSV))
         elif cabecera != COLUMNAS_CSV:        # CSV de otro formato: lo aparto, no lo mezclo
             respaldo = archivo.with_name(f"{archivo.stem}_anterior_{time.strftime('%Y%m%d_%H%M%S')}.csv")
