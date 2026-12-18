@@ -47,6 +47,8 @@ Otras opciones:
 python toques_y_selenium.py --verificar-password        # prueba la contraseña guardada contra el portal
 python toques_y_selenium.py --guardar-password-portal   # contraseña aparte para el portal (ver abajo)
 python toques_y_selenium.py --metricas                  # resumen del CSV: OK / sin datos / bloqueo / fallo
+python toques_y_selenium.py --reintentar-fallos         # vuelve a buscar solo los RUC con FALLO (máx. 3 fallos por RUC)
+python toques_y_selenium.py --excel FPP_..._3.xlsx      # usar otro Excel de entrada sin editar el código
 python divisor_csv.py                                   # separa válidos y vacíos de resultado_rucs.csv
 python divisor_csv.py otro_resultado.csv                # lo mismo, con otro CSV de entrada
 ```

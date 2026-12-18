@@ -56,7 +56,7 @@ COLUMNA_VALORES = None        # None = autodetecta (RUC/documento/DNI); o el nom
 HOJA_VALORES = 0              # índice o nombre de la hoja
 PAUSA_ENTRE_BUSQUEDAS = 1.5     # segundos entre una búsqueda y la siguiente
 # Popup "Consulta de Productos" que sale al presionar la lupa
-TIMEOUT_POPUP = 3            # segundos esperando que aparezca el popup
+TIMEOUT_POPUP = 10           # segundos esperando que aparezca el popup (con 3 s fallaba ~60% en la VM)
 REGEX_POPUP = re.compile(r"popup|consulta de productos", re.I)
 # Popup "Consulta de Clientes": sale cuando el número tiene varios clientes (RUC, Pasaporte...).
 # Se marca la fila cuyo Tipo Documento es TIPO_DOC_CLIENTE y se presiona Seleccionar
@@ -96,6 +96,10 @@ MANTENER_ABIERTO = False      # True = deja el navegador abierto al terminar el 
 # Si el navegador se cierra a mitad del proceso, se abre de nuevo y se retoma desde el CSV
 MAX_REINICIOS_SIN_AVANCE = 3  # reinicios seguidos sin guardar ningún RUC nuevo antes de rendirse
 MAX_CAIDAS_POR_RUC = 2        # si el navegador se cae N veces con el mismo RUC, lo guardo FALLO y sigo
+# --reintentar-fallos: vuelve a buscar los RUC cuyo último resultado en el CSV es FALLO,
+# hasta que un RUC acumule MAX_FALLOS_POR_RUC filas FALLO (entonces se da por perdido)
+MODO_REINTENTO = False
+MAX_FALLOS_POR_RUC = 3
 PANTALLA_CARGA = True         # ventana de carga en negro y blanco mientras trabaja
 # ================================================================
 
@@ -357,8 +361,9 @@ def buscar_en_siac(driver, valor=VALOR_BUSQUEDA):
     return True
 
 
-def leer_valores(ruta=ARCHIVO_VALORES, columna=COLUMNA_VALORES, hoja=HOJA_VALORES):
+def leer_valores(ruta=None, columna=COLUMNA_VALORES, hoja=HOJA_VALORES):
     """Lee el Excel y devuelve los valores a buscar, sin vacíos ni duplicados."""
+    ruta = ruta or ARCHIVO_VALORES                 # se lee al llamar: --excel lo cambia en el main
     from openpyxl import load_workbook
 
     archivo = Path(ruta)
@@ -1396,20 +1401,47 @@ def _caida_con_ruc(ruc, error):
     raise NavegadorCerrado(f"se cerró el navegador buscando {ruc} ({type(error).__name__}: {error})"[:300])
 
 
+def fallos_para_reintentar(ruta=ARCHIVO_CSV, max_fallos=MAX_FALLOS_POR_RUC):
+    """RUCs cuyo último resultado en el CSV es FALLO y que fallaron menos de max_fallos veces,
+    en el orden en que aparecieron por primera vez. Se recalcula en cada arranque, así que lo que
+    ya salió bien en un reintento no se repite."""
+    archivo = Path(ruta)
+    if not archivo.exists():
+        return []
+    with open(archivo, newline="", encoding="utf-8-sig") as f:
+        filas = list(csv.reader(f))
+    if not filas:
+        return []
+    cabecera, ultimo, fallos = filas[0], {}, {}
+    for fila in filas[1:]:
+        ruc, _, est, _ = _leer_fila(cabecera, fila)
+        if not ruc:
+            continue
+        ultimo[ruc] = est                     # dict conserva el orden de la primera aparición
+        if est == FALLO:
+            fallos[ruc] = fallos.get(ruc, 0) + 1
+    return [ruc for ruc, est in ultimo.items() if est == FALLO and fallos[ruc] < max_fallos]
+
+
 def buscar_lote(driver, handle_portal, handle_siac, valores=None):
     """Busca en SIAC cada valor del Excel, uno tras otro.
 
     Retoma donde se quedó: si el CSV ya tiene filas, empieza en el RUC que sigue al último guardado.
     Tras guardar cada valor en el CSV cierra todas las ventanas (incluida la de SIAC Único),
     vuelve al portal y hace clic otra vez en SIAC Único para el siguiente valor."""
-    valores = leer_valores() if valores is None else valores
+    if valores is None:
+        valores = fallos_para_reintentar() if MODO_REINTENTO else leer_valores()
     if not valores:
-        log.warning("[8/8] El Excel no tiene valores que buscar.")
+        log.warning("[8/8] %s", "No quedan RUCs con FALLO para reintentar." if MODO_REINTENTO
+                    else "El Excel no tiene valores que buscar.")
         return
 
     total = len(valores)
     inicio = 0
-    ultimo = ultimo_ruc_csv()
+    ultimo = None if MODO_REINTENTO else ultimo_ruc_csv()   # en reintento la lista ya sale del CSV
+    if MODO_REINTENTO:
+        log.info("[8/8] Reintento de fallos: %d RUCs (último resultado FALLO, menos de %d fallos).",
+                 total, MAX_FALLOS_POR_RUC)
     if ultimo in valores:
         inicio = valores.index(ultimo) + 1
         log.info("[8/8] El CSV terminó en %s (%d/%d); retomo desde el siguiente.", ultimo, inicio, total)
@@ -1966,9 +1998,16 @@ if __name__ == "__main__":
                     help="Guardar la contraseña del portal de distribuidores")
     ap.add_argument("--verificar-password", action="store_true",
                     help="Ver qué contraseña hay guardada y probarla contra el portal")
+    ap.add_argument("--reintentar-fallos", action="store_true",
+                    help="Volver a buscar solo los RUC cuyo último resultado en el CSV es FALLO")
+    ap.add_argument("--excel", metavar="ARCHIVO",
+                    help="Excel de entrada en vez de ARCHIVO_VALORES (ej. FPP_SOLO_RUC_2026-11-20_3.xlsx)")
     ap.add_argument("--metricas", action="store_true",
                     help="Solo mostrar el resumen del CSV (válidos / vacíos / bloqueados)")
     args = ap.parse_args()
+    MODO_REINTENTO = args.reintentar_fallos
+    if args.excel:
+        ARCHIVO_VALORES = args.excel
 
     if args.metricas:
         metricas_csv(max_listado=10**6)       # aquí sí lista todos los RUCs
