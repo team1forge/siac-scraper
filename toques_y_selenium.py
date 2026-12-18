@@ -56,7 +56,7 @@ COLUMNA_VALORES = None        # None = autodetecta (RUC/documento/DNI); o el nom
 HOJA_VALORES = 0              # índice o nombre de la hoja
 PAUSA_ENTRE_BUSQUEDAS = 1.5     # segundos entre una búsqueda y la siguiente
 # Popup "Consulta de Productos" que sale al presionar la lupa
-TIMEOUT_POPUP = 10           # segundos esperando que aparezca el popup (con 3 s fallaba ~60% en la VM)
+TIMEOUT_POPUP = 10           # segundos esperando que aparezca el popup
 REGEX_POPUP = re.compile(r"popup|consulta de productos", re.I)
 # Popup "Consulta de Clientes": sale cuando el número tiene varios clientes (RUC, Pasaporte...).
 # Se marca la fila cuyo Tipo Documento es TIPO_DOC_CLIENTE y se presiona Seleccionar
@@ -66,7 +66,7 @@ TIPO_DOC_CLIENTE = "RUC"
 # se acepta, el RUC se guarda con datos vacíos y se pasa al siguiente
 REGEX_ALERTA = re.compile(r"no est[aá] autorizad|^\s*alerta\s*$", re.I | re.M)
 TIMEOUT_CIERRE_ALERTA = 3    # segundos esperando que la alerta se cierre tras el clic en Aceptar
-TIMEOUT_DATOS = 3            # segundos esperando que el popup termine de pintar sus tablas
+TIMEOUT_DATOS = 10           # segundos esperando que el popup termine de pintar sus tablas (con 3 s fallaba >50% en la VM)
 ESPERA_DATOS = 1              # segundos entre lectura y lectura del popup
 ESPERA_POPUP_VACIO = 2        # segundos con las tablas sin filas para dar el popup por vacío
 CLIC_EN_TOTAL_ACTIVAS = True  # tras leer los totales, clic en el número de activas (abre otro popup)
