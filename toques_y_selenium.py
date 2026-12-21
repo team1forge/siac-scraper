@@ -19,11 +19,12 @@ import csv
 import logging
 import os
 import re
+import socket
 import sys
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from urllib.parse import unquote
+from urllib.parse import unquote, urlsplit
 
 import keyring
 from pywinauto import Desktop
@@ -95,6 +96,8 @@ PERFIL_DIR = Path(f"./perfil_{NAVEGADOR}").resolve()
 MANTENER_ABIERTO = False      # True = deja el navegador abierto al terminar el script
 # Si el navegador se cierra a mitad del proceso, se abre de nuevo y se retoma desde el CSV
 MAX_REINICIOS_SIN_AVANCE = 3  # reinicios seguidos sin guardar ningún RUC nuevo antes de rendirse
+ESPERA_MAX_PORTAL = 30 * 60   # segundos esperando que vuelva la VPN / el portal antes de rendirse
+PAUSA_REVISAR_PORTAL = 15     # segundos entre revisión y revisión del portal
 MAX_CAIDAS_POR_RUC = 2        # si el navegador se cae N veces con el mismo RUC, lo guardo FALLO y sigo
 # --reintentar-fallos: vuelve a buscar los RUC cuyo último resultado en el CSV es FALLO,
 # hasta que un RUC acumule MAX_FALLOS_POR_RUC filas FALLO (entonces se da por perdido)
@@ -135,6 +138,39 @@ _siac_autenticado = False                 # True tras el 1er login en SIAC; se r
 
 class NavegadorCerrado(RuntimeError):
     """El navegador (o el driver) se cerró: hay que abrirlo de nuevo y retomar."""
+
+
+class PortalSinConexion(RuntimeError):
+    """El portal no responde en la red: VPN desconectada o portal caído."""
+
+
+class PortalNoDejaEntrar(RuntimeError):
+    """El portal responde, pero tras teclear las credenciales sigue en blanco."""
+
+
+def _portal_responde(url=URL_SELENIUM, timeout=5):
+    """True si el servidor del portal acepta conexiones (no envía credenciales)."""
+    destino = urlsplit(url)
+    try:
+        with socket.create_connection((destino.hostname, destino.port or 80), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def _esperar_portal(url=URL_SELENIUM):
+    """Espera a que el portal vuelva a responder; PortalSinConexion si pasa ESPERA_MAX_PORTAL."""
+    inicio = time.time()
+    log.warning("[conexión] El portal no responde: revisa que la VPN (Ivanti) siga conectada. "
+                "Espero hasta %d min y continúo solo.", ESPERA_MAX_PORTAL // 60)
+    _pantalla.actualizar(fase="Sin conexión con el portal", detalle="Revisa la VPN (Ivanti)")
+    while time.time() - inicio < ESPERA_MAX_PORTAL:
+        time.sleep(PAUSA_REVISAR_PORTAL)
+        if _portal_responde(url):
+            log.info("[conexión] El portal volvió a responder; retomo desde el CSV.")
+            return
+    raise PortalSinConexion(f"El portal no respondió en {ESPERA_MAX_PORTAL // 60} min. "
+                            "Reconecta la VPN (Ivanti) y vuelve a ejecutar.")
 
 
 def _driver_vivo(driver):
@@ -1896,8 +1932,13 @@ def flujo_portal(url=URL_SELENIUM, opcion=TEXTO_OPCION):
     driver = abrir_selenium(url, navegar=False)
     _pantalla.actualizar(fase="Iniciando sesión en el portal", detalle=url)
     driver.get(url)                        # con pageLoadStrategy 'none' vuelve enseguida
-    esperar_credenciales_usuario(driver)
+    entro = esperar_credenciales_usuario(driver)
     _esperar_carga(driver)
+    if not entro and _hay_dialogo_auth(driver):
+        # No reintento: repetir una contraseña rechazada puede bloquear el usuario
+        raise PortalNoDejaEntrar(
+            f"El portal no dejó entrar a {USUARIO_PORTAL}: la contraseña puede estar vencida, cambiada o "
+            "bloqueada. Entra a mano en Chrome antes de volver a ejecutar.")
     log.info("[6/8] Portal listo: %s", driver.current_url)
     clic_opcion_portal(driver, opcion)
     return driver
@@ -1918,6 +1959,7 @@ def _descartar_navegador():
 def flujo_con_reinicios(url=URL_SELENIUM, opcion=TEXTO_OPCION):
     """flujo_portal(), pero si el navegador se cierra a mitad del proceso lo abre de nuevo desde
     cero (portal -> credenciales -> SIAC) y el lote retoma desde el último RUC del CSV.
+    Si el portal no responde (VPN caída), espera hasta ESPERA_MAX_PORTAL a que vuelva.
     Se rinde tras MAX_REINICIOS_SIN_AVANCE reinicios seguidos sin guardar ningún RUC nuevo."""
     sin_avance = 0
     while True:
@@ -1925,6 +1967,12 @@ def flujo_con_reinicios(url=URL_SELENIUM, opcion=TEXTO_OPCION):
         try:
             return flujo_portal(url, opcion)
         except Exception as e:
+            if not _portal_responde(url):
+                # se cortó la VPN o el portal: no es culpa del RUC ni del navegador
+                log.warning("[conexión] %s", str(e)[:300])
+                _descartar_navegador()
+                _esperar_portal(url)
+                continue
             if not isinstance(e, NavegadorCerrado) and _driver_vivo(_driver_activo):
                 raise                         # error con el navegador abierto: no lo tapo
             sin_avance = 0 if ultimo_ruc_csv() != avance_antes else sin_avance + 1
