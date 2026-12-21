@@ -49,6 +49,7 @@ ESPERA_FOCO = 1.5               # segundos antes de empezar a teclear (que el di
 
 URL_SELENIUM = "http://portaldistribuidores.tim.com.pe:1616/SitePages/inicio.aspx"
 TEXTO_OPCION = "SIAC Unico"   # opción a buscar y clicar dentro del portal
+URL_SIAC = "http://intranetsiacunico/Home/Index"   # página con el buscador (la raíz es una página en blanco)
 TIPO_BUSQUEDA = "Documento Identidad"   # opción del desplegable de búsqueda en SIAC Único
 VALOR_BUSQUEDA = ""           # un solo valor. Vacío = itera el Excel de abajo
 # Excel con los valores a buscar (en la misma carpeta que este script)
@@ -1663,7 +1664,11 @@ def clic_opcion_portal(driver, texto=TEXTO_OPCION):
     """Desde el portal abre SIAC Único y lanza la búsqueda (un valor o el lote del Excel)."""
     handle_portal = driver.current_window_handle
     _pantalla.actualizar(fase="Abriendo SIAC Único", detalle=texto)
-    handle_siac = abrir_siac(driver, texto)
+    try:
+        handle_siac = abrir_siac(driver, texto)
+    except Exception as e:
+        # el portal ya aceptó la contraseña: reabro el navegador (hasta MAX_REINICIOS_SIN_AVANCE)
+        raise NavegadorCerrado(f"no pude abrir SIAC: {e}") from e
     if VALOR_BUSQUEDA:
         buscar_en_siac(driver, VALOR_BUSQUEDA)     # override: un solo valor
     else:
@@ -1694,6 +1699,32 @@ def volver_al_portal(driver, handle_portal):
         esperar_credenciales_usuario(driver)
         _esperar_carga(driver)
     log.info("[7/8] Cerré %d ventana(s); de vuelta en el portal.", cerradas)
+
+
+def _asegurar_siac(driver, timeout=15):
+    """Deja el driver en la página de SIAC con el buscador. La raíz de SIAC es una página en blanco
+    que abre el buscador en otra ventana; si esa ventana no aparece, entro directo a URL_SIAC."""
+    es_buscador = lambda url: "/home/index" in (url or "").lower()
+    for h, _, url in _ventanas_vivas(driver):
+        if es_buscador(url):
+            driver.switch_to.window(h)
+            return
+    siac = [h for h, _, url in _ventanas_vivas(driver) if "intranetsiacunico" in url.lower()]
+    if not siac:
+        raise RuntimeError("No quedó abierta ninguna ventana de SIAC.")
+    driver.switch_to.window(siac[-1])
+    log.warning("[7/8] SIAC quedó en la página en blanco; entro directo a %s", URL_SIAC)
+    driver.get(URL_SIAC)
+    fin = time.time() + timeout
+    while time.time() < fin:
+        time.sleep(1)
+        try:
+            if es_buscador(driver.current_url) and not _hay_dialogo_auth(driver):
+                _esperar_carga(driver)
+                return
+        except Exception:
+            continue
+    raise RuntimeError("SIAC siguió en blanco después de iniciar sesión.")
 
 
 def abrir_siac(driver, texto=TEXTO_OPCION):
@@ -1752,6 +1783,7 @@ def abrir_siac(driver, texto=TEXTO_OPCION):
         if not _siac_autenticado:
             esperar_credenciales_usuario(driver)
         _esperar_carga(driver)
+    _asegurar_siac(driver)
     _siac_autenticado = True
     log.info("[7/8] SIAC listo: %s", driver.current_url)
 
